@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Kline } from '@dshtrading/api'
-import { decodeDayFile, forwardAdjust, hasExRightsAfter, isAShareEtf, isAShareStock, joinTail, localDailyKlines, localDailyThrough, missingWeekdays, sinceLastSplit, toKlines } from '../src/local-klines.ts'
+import { decodeDayFile, forwardAdjust, hasExRightsAfter, isAShareEtf, isAShareStock, joinTail, localDailyKlines, localDailyThrough, missingWeekdays, sinceLastSplit, splitEvents, toKlines } from '../src/local-klines.ts'
 
 function dayRecord(date: number, open: number, high: number, low: number, close: number, shares: number, amount = 0): Buffer {
   const raw = Buffer.alloc(32)
@@ -58,7 +58,18 @@ describe('.day 文件', () => {
     expect(decodeDayFile(dayRecord(20261102, 788, 800, 780, 795, 1000, 5_000_000), 'etf')).toEqual([])
   })
 
-  it('用户看拆分过的 ETF 时只看到拆分之后的历史，不出现假断崖', () => {
+  it('用户看 gbbq 记了拆分的 ETF：拆分前的价格按比例复权，历史完整且没有断崖', () => {
+    // Given 588200 在 2026-07-21 一拆三（gbbq 类别 11，比例 3）
+    const bars = [bar(20260718, 3.5), bar(20260720, 3.539), bar(20260721, 1.349), bar(20260722, 1.36)]
+    // When 份额拆分换成复权事件后前复权
+    const adjusted = sinceLastSplit(forwardAdjust(bars, splitEvents([{ date: 20260721, ratio: 3 }]), 3))
+    // Then 四根都在，拆分前除以 3，和通达信前复权一致（3.539 / 3 = 1.180）
+    expect(adjusted.map(item => item.close)).toEqual([1.167, 1.18, 1.349, 1.36])
+    // 比例不是正数的记录不当拆分
+    expect(splitEvents([{ date: 20260721, ratio: 0 }, { date: 20260722, ratio: 1 }])).toEqual([])
+  })
+
+  it('用户看拆分没有记录的 ETF 时只看到跳变之后的历史，不出现假断崖', () => {
     // Given 第三根从 3.539 跳到 1.349（gbbq 没有拆分记录）
     const bars = [bar(20260718, 3.5), bar(20260720, 3.539), bar(20260721, 1.349), bar(20260722, 1.36)]
     // When 截断

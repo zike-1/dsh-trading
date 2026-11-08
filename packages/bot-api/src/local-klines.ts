@@ -13,7 +13,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Kline } from '@dshtrading/api'
 import { tdxDir } from './local-data-config.ts'
-import { gbbqSymbol, readLocalDividends, type DividendEvent } from './local-gbbq.ts'
+import { gbbqSymbol, readLocalDividends, readLocalSplits, type DividendEvent, type SplitEvent } from './local-gbbq.ts'
 
 const RECORD_SIZE = 32
 const DAY_MS = 86_400_000
@@ -102,14 +102,24 @@ export function decodeDayFile(raw: Buffer, kind: 'stock' | 'etf' = 'stock'): Raw
 const ETF_SPLIT_JUMP = 0.25
 
 /**
- * gbbq 不记 ETF 的份额拆分，比例也不能从价格倒推，所以只保留最后一次拆分之后的历史
- * （2026-11-03 实测 588200 在 2026-07-21 从 3.539 跳到 1.349，gbbq 没有对应记录）。
+ * 份额拆分按 gbbq 类别 11 复权之后，仍然超过这个幅度的跳变说明拆分没有记录；比例不能从价格倒推，
+ * 所以只保留这次跳变之后的历史（兜底；2026-11-07 起 588200、588170 的拆分已由 gbbq 复权，见 splitEvents）。
  */
 export function sinceLastSplit(bars: readonly RawDayBar[]): RawDayBar[] {
   for (let i = bars.length - 1; i > 0; i--) {
     if (Math.abs(bars[i]!.close / bars[i - 1]!.close - 1) > ETF_SPLIT_JUMP) return bars.slice(i)
   }
   return [...bars]
+}
+
+/**
+ * ETF 份额拆分换成前复权事件：1 份拆成 r 份，等于每 10 份送 (r - 1) × 10 份（合并时 r < 1，送转为负）。
+ * 比例来自 gbbq 原文，不从价格推；比例不是正数的记录跳过。
+ */
+export function splitEvents(splits: readonly SplitEvent[]): DividendEvent[] {
+  return splits
+    .filter(split => Number.isFinite(split.ratio) && split.ratio > 0 && split.ratio !== 1)
+    .map(split => ({ date: split.date, cash: 0, rightsPrice: 0, bonus: (split.ratio - 1) * 10, rights: 0 }))
 }
 
 /**
@@ -215,6 +225,14 @@ async function cachedTail(symbol: string, lastDate: number, limit: number, fetch
   }
 }
 
+/** 复权要用的事件：个股是除权除息；ETF 再加 gbbq 里的份额拆分。读不到 gbbq 返回 null。 */
+async function adjustEvents(key: string, kind: 'stock' | 'etf'): Promise<DividendEvent[] | null> {
+  const dividends = await readLocalDividends(key)
+  if (dividends === null || kind === 'stock') return dividends
+  const splits = await readLocalSplits(key)
+  return splits === null ? null : [...dividends, ...splitEvents(splits)]
+}
+
 /** 只读 .day 和 gbbq，不接受请求参数中的路径。任何一步读不到都返回 null，调用方走接口。 */
 export async function readLocalBars(symbol: string): Promise<Kline[] | null> {
   const key = gbbqSymbol(symbol)
@@ -224,11 +242,12 @@ export async function readLocalBars(symbol: string): Promise<Kline[] | null> {
   const root = tdxDir()
   if (root === undefined) return null
   try {
-    const decoded = decodeDayFile(await readFile(join(root, 'vipdoc', key.slice(0, 2), 'lday', `${key}.day`)), kind)
-    const bars = kind === 'etf' ? sinceLastSplit(decoded) : decoded
-    const dividends = await readLocalDividends(key)
-    if (bars.length === 0 || dividends === null) return null
-    return toKlines(forwardAdjust(bars, dividends, kind === 'etf' ? 3 : 2))
+    const bars = decodeDayFile(await readFile(join(root, 'vipdoc', key.slice(0, 2), 'lday', `${key}.day`)), kind)
+    const events = await adjustEvents(key, kind)
+    if (bars.length === 0 || events === null) return null
+    if (kind === 'stock') return toKlines(forwardAdjust(bars, events, 2))
+    // ETF：分红和份额拆分一起复权；复权后还有的大跳变（拆分没记录）才截断
+    return toKlines(sinceLastSplit(forwardAdjust(bars, events, 3)))
   } catch {
     return null
   }
@@ -269,7 +288,7 @@ export async function localDailyKlines(symbol: string, limit: number | undefined
   if (missing > MAX_TAIL_WEEKDAYS) return null
   // 缺口里已知有除权：本地和接口的复权基准不一致，拼起来或只给本地再追加实时价都会出假跳空，交给接口整段
   const key = gbbqSymbol(symbol)
-  if (key !== null && hasExRightsAfter(await readLocalDividends(key), lastDate)) return null
+  if (key !== null && hasExRightsAfter(await adjustEvents(key, isAShareEtf(key) ? 'etf' : 'stock'), lastDate)) return null
   let tail: Kline[]
   try {
     tail = await cachedTail(symbol, lastDate, missing + 2, fetchTail, now)

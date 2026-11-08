@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createBridgeHost, dispatchBridgeRequest, TradingBridge } from '../src/bridge.ts'
-import { decodeGbbqFloats, gbbqSymbol } from '../src/local-gbbq.ts'
+import { decodeGbbq, decodeGbbqFloats, gbbqSymbol } from '../src/local-gbbq.ts'
 
 /** 本机 gbbq 里 601985 的三条原始记录，期望值由 pytdx 解出。 */
 const RECORDS = [
@@ -18,7 +18,17 @@ function gbbqFile(records: readonly string[]): Buffer {
   return Buffer.concat([header, ...records.map(record => Buffer.from(record, 'base64'))])
 }
 
+/** 本机 gbbq 里 588200 的份额拆分记录（类别 11，2026-07-21 一拆三）。 */
+const SPLIT_588200 = '0dZlNDH8OpJTbHgB4XKqEYasFCdtDW5FQAAAAAA='
+
 describe('本地通达信 gbbq 读取', () => {
+  it('管理员：ETF 份额拆分（类别 11）解出日期和比例', () => {
+    // Given 588200 的真实拆分记录
+    // When 解密
+    // Then 2026-07-21 一拆三，和通达信前复权因子 1/3 一致
+    expect(decodeGbbq(gbbqFile([SPLIT_588200])).splits.get('sh588200')).toEqual([{ date: 20260721, ratio: 3 }])
+  })
+
   it('管理员：解出的流通股本变动与 pytdx 逐值一致', () => {
     // Given 三条真实记录
     // When 解密
