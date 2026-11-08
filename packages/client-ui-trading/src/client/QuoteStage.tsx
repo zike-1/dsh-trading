@@ -255,6 +255,8 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
    * 五日级别跨源时 ticker 必须向同一源取价，见 fiveDayTickerProvider。 */
   const [klinesProvider, setKlinesProvider] = useState<string | undefined>(undefined)
   const [kError, setKError] = useState<string | null>(null)
+  /** 当前数据源不提供这个周期、已自动切回日 K 时的一行提示（几秒后消失）。 */
+  const [intervalNote, setIntervalNote] = useState<string | null>(null)
   const [ticker, setTicker] = useState<Ticker | null>(null)
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -466,9 +468,27 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
       setKError(null)
     } catch (error) {
       if (requestRef.current !== request) return
-      setKError(String((error as { message?: string })?.message ?? error))
+      const message = String((error as { message?: string })?.message ?? error)
+      // 2026-11-07：数据源不提供这个周期（如腾讯公开接口的港股没有分钟线）时，不停在报错上——
+      // 切回日 K 并改写该市场的周期记忆，否则下次打开同市场的标的又会落在这个报错上。
+      if (isUnsupportedIntervalError(message) && chartInterval !== '1d' && chartInterval !== FIVE_DAY_INTERVAL) {
+        setIntervalNote(t('quote.intervalFallback', { interval: chartInterval }))
+        setKError(null)
+        writeInterval(market, '1d')
+        setIntervalFor('1d')
+        return
+      }
+      setKError(message)
     }
   }, residentPollMs(market, chartInterval === FIVE_DAY_INTERVAL ? FIVE_DAY_RESYNC_MS : KLINE_RESYNC_MS), [market, symbol, chartInterval, fiveDayCap])
+
+  // 自动切回日 K 的提示只留几秒；换标的时立即清掉
+  useEffect(() => {
+    if (intervalNote === null) return
+    const timer = setTimeout(() => setIntervalNote(null), 8000)
+    return () => clearTimeout(timer)
+  }, [intervalNote])
+  useEffect(() => { setIntervalNote(null) }, [market, symbol])
 
   // 日K参考（头部涨跌/昨收）：1d 视图下参考序列就是图表序列（上面那拍已经喂过 setDaily），
   // 不再重复取数；其它周期另取一次，每标的只拉一次。
@@ -1374,6 +1394,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
       )}
 
       {viewTab === 'chart' && kError !== null && <div className={css.error}>{t('quote.loadFailedColon', { error: kError })}</div>}
+      {viewTab === 'chart' && intervalNote !== null && <div role="status" className={css.intervalNote} data-dshtrading-interval-note="">{intervalNote}</div>}
       {viewTab === 'chart' && market === 'cn' && chartInterval !== '1d' && visibleInstances.some(instance => instance.id === 'amv-regime') && (
         <div role="status" style={{ fontSize: 11, padding: '4px 12px' }}>{t('amv.dailyOnly')}</div>
       )}
@@ -2097,6 +2118,11 @@ function fmtDay(ms: number): string {
   const date = new Date(ms)
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+/** 取数报错是不是「这个数据源不提供该周期」（错误码 TRADING_UNSUPPORTED_INTERVAL）。 */
+export function isUnsupportedIntervalError(message: string): boolean {
+  return message.includes('TRADING_UNSUPPORTED_INTERVAL')
 }
 
 function readInterval(market: MarketId): string {

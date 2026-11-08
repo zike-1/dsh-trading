@@ -89,6 +89,7 @@ export type MarketLocaleKey =
   | 'quote.updated'
   | 'quote.loadFailed'
   | 'quote.loadFailedColon'
+  | 'quote.intervalFallback'
   | 'quote.noData'
   | 'quote.tab.chart'
   | 'quote.tab.fundamentals'

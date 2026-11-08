@@ -82,6 +82,14 @@ describe('SessionRail 新建会话/折叠的容器让位', () => {
     expect(view.container.querySelector('[data-dshtrading-flash-panel]')).not.toBeNull()
   })
 
+  it('用户打开工作台：右侧默认显示报告页签（2026-11-08），打开快讯等其它页签时照旧互斥收起', async () => {
+    const { view } = renderRail()
+    expect(screen.getByRole('button', { name: 'stage.report' }).getAttribute('aria-pressed')).toBe('true')
+    expect(document.body.dataset.dshtradingReportOpen).toBe('on')
+    await openFlashPanel(view)
+    expect(screen.getByRole('button', { name: 'stage.report' }).getAttribute('aria-pressed')).toBe('false')
+  })
+
   it('文件页签：展开态点击收起宿主右栏，收起态点击走官方 openTab 通路', async () => {
     const open = renderRail(true)
     fireEvent.click(screen.getByRole('button', { name: 'files.open' }))

@@ -892,3 +892,10 @@
   background: var(--dsw-futu-border-default, #e3e6ea);
   vertical-align: middle;
 }
+
+/* 周期不可用、已自动切回日 K 的提示（中性色，几秒后消失） */
+.intervalNote {
+  padding: 6px 0;
+  color: var(--dsw-futu-text-muted, #86909c);
+  font-size: 12px;
+}

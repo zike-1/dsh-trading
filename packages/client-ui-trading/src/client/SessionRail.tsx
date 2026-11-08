@@ -71,7 +71,9 @@ export function SessionRail({ t, useFolded, useRightbar, startNewSession, toggle
   // 选股页签（功能页签 7 号，2026-11-04）：通达信自己的公式引擎选股；与其余页签互斥。
   const [screenerOpen, setScreenerOpen] = useState(false)
   // 报告页签（功能页签 8 号，2026-11-04）：zettaranc 每日报告与前向检验；与其余页签互斥。
-  const [reportOpen, setReportOpen] = useState(false)
+  // 2026-11-08 用户要求：进来默认显示报告（而不是会话列）；DSH 桌面端内置浏览器每次重启都清空
+  // 页面存储，所以做成默认值而不是记忆。打开其它页签照旧互斥收起它。
+  const [reportOpen, setReportOpen] = useState(true)
   // 文件页签（功能页签 5 号，2026-09-15）：宿主右侧栏 dock 展开态的镜像
   // （rightbar-store），不是本组件的私有开关——宿主侧入口同样点亮/熄灭。
   const filesOpen = useRightbar(value => value)
