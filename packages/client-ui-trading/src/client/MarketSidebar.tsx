@@ -16,6 +16,7 @@ import { rowsFor } from './store.ts'
 import { changePercent, directionColor, fmtPercent, fmtPrice } from './format.ts'
 import { TICKERS_CHUNK } from './holdings-store.ts'
 import { intradayCandidates, intradayRequest, selectIntradaySeries } from './intraday-series.ts'
+import { adjacentWeekday, MARKET_TIMEZONE, marketLocalDay } from './market-time.ts'
 import { publishMarketProviders } from './market-providers.ts'
 import { colorModeStore } from './color-mode.ts'
 import { entryForm, entryMeta, formBadgeKey, resolveAssetClass, type InstrumentMeta } from './instrument-meta.ts'
@@ -98,13 +99,14 @@ export function pruneRecord<T>(current: Record<string, T>, live: ReadonlySet<str
 const EMPTY_CLOSES: readonly number[] = []
 
 /** 面板展示的价格字段是否等价（timestamp 等非展示字段不参与，避免静止行情空转）。 */
-export function displayTickerEqual(prev: Ticker | undefined, next: Ticker): boolean {
+export function displayTickerEqual(prev: Ticker | undefined, next: Ticker, timezone?: string | null): boolean {
   return prev !== undefined
     && prev.symbol === next.symbol
     && prev.name === next.name
     && prev.price === next.price
     && prev.prevClose === next.prevClose
     && prev.changePercent === next.changePercent
+    && (!timezone || prev.timestamp === next.timestamp || marketLocalDay(timezone, prev.timestamp) === marketLocalDay(timezone, next.timestamp))
 }
 
 export function MarketSidebar({
@@ -299,12 +301,15 @@ export function MarketSidebar({
           const klines = await fetchKlines(row.market, row.symbol, req.interval, req.limit)
           const picked = selectIntradaySeries(row.market, klines)
           if (picked.closes.length === 0) throw new Error('empty intraday series')
+          const timezone = MARKET_TIMEZONE[row.market]
+          const sessionDay = timezone === null ? undefined : marketLocalDay(timezone, klines[klines.length - 1]!.openTime)
           setSeries((current) => ({
             ...current,
             [key]: {
               closes: picked.closes,
               ...(picked.xFractions !== undefined ? { xFractions: picked.xFractions } : {}),
-              prevClose: current[key]?.prevClose,
+              sessionDay,
+              prevClose: current[key]?.sessionDay === sessionDay ? current[key]?.prevClose : undefined,
               fetchedAt: Date.now(),
               mode: 'intraday',
               interval,
@@ -322,7 +327,8 @@ export function MarketSidebar({
             ...current,
             [key]: {
               closes: daily.map(candle => candle.close),
-              prevClose: daily.length >= 2 ? daily[daily.length - 2]?.close : current[key]?.prevClose,
+              sessionDay: MARKET_TIMEZONE[row.market] === null ? undefined : new Date(daily[daily.length - 1]!.openTime).toISOString().slice(0, 10),
+              prevClose: daily[daily.length - 2]?.close,
               fetchedAt: Date.now(),
               mode: 'daily',
             },
@@ -334,12 +340,19 @@ export function MarketSidebar({
       // ticker.prevClose 优先，等下一拍按 ticker 实际缺省与否再决定，首拍因此少 N 次必废请求。
       const ticker = prices[key]
       if (ticker === undefined || ticker.prevClose !== undefined) return
-      if (series[key]?.prevClose !== undefined) return
+      const timezone = MARKET_TIMEZONE[row.market]
+      const quoteDay = timezone === null ? undefined : marketLocalDay(timezone, ticker.timestamp)
+      if (series[key]?.prevClose !== undefined && series[key]?.sessionDay === quoteDay) return
       try {
         const pair = await fetchKlines(row.market, row.symbol, '1d', 2)
-        const prevClose = pair.length >= 2 ? pair[pair.length - 2]?.close : undefined
+        const last = pair[pair.length - 1]
+        if (last === undefined) return
+        const lastDay = new Date(last.openTime).toISOString().slice(0, 10)
+        const prevClose = quoteDay === undefined || lastDay === quoteDay
+          ? pair[pair.length - 2]?.close
+          : adjacentWeekday(lastDay, quoteDay) ? last.close : undefined
         if (prevClose !== undefined) {
-          setSeries((current) => current[key] === undefined ? current : ({
+          setSeries((current) => current[key] === undefined || current[key]?.sessionDay !== quoteDay ? current : ({
             ...current,
             [key]: { ...(current[key] as ReferenceSeries), prevClose },
           }))
@@ -407,7 +420,8 @@ export function MarketSidebar({
         let changed = false
         const merged = { ...current }
         for (const [key, ticker] of Object.entries(next)) {
-          if (displayTickerEqual(current[key], ticker)) continue
+          const market = rowByKey.get(key)?.market
+          if (displayTickerEqual(current[key], ticker, market && MARKET_TIMEZONE[market])) continue
           merged[key] = ticker
           changed = true
         }
@@ -650,8 +664,11 @@ export function MarketSidebar({
                 const price = ticker?.price
                 // 涨跌幅昨收优先用快照官方锚点；日 K 推算仅作快照缺 prevClose 时的兜底
                 // （日 K 序列可能缺最新收盘 bar，倒数第二根会错位一个交易日）。
-                const pct = changePercent(price, ticker?.prevClose ?? ref?.prevClose)
-                const up = (pct ?? 0) >= 0
+                const timezone = MARKET_TIMEZONE[row.market]
+                const sameSession = ticker !== undefined && (timezone === null || marketLocalDay(timezone, ticker.timestamp) === ref?.sessionDay)
+                const pct = changePercent(price, ticker?.prevClose ?? (sameSession ? ref?.prevClose : undefined))
+                const baseline = (sameSession ? ticker?.prevClose : undefined) ?? ref?.prevClose
+                const sparkChange = changePercent(sameSession ? price : ref?.closes.at(-1), baseline)
                 const selected = selection !== null && selection.market === row.market && selection.symbol === row.symbol
                 const memberOf = row.groups ?? []
                 // 形态徽标（2026-10-08 P5）：现货不挂徽标（默认形态），永续按资产类别细分。
@@ -689,11 +706,12 @@ export function MarketSidebar({
                         {...(ref?.xFractions !== undefined ? { xFractions: ref.xFractions } : {})}
                         width={56}
                         height={22}
-                        up={up}
+                        up={sparkChange === undefined || sparkChange === 0 ? null : sparkChange > 0}
                         colorMode={colorMode}
                         // 分时走势画一条很浅的昨收线：形状和涨跌幅方向对得上（日 K 降级不画）
-                        baseline={ref?.mode === 'intraday' ? (ticker?.prevClose ?? ref.prevClose) : undefined}
+                        baseline={ref?.mode === 'intraday' ? baseline : undefined}
                       />
+                      {ref?.mode === 'daily' && <span className={css.sparkPeriod}>{t('header.trendDaily', { n: ref.closes.length })}</span>}
                     </span>
                     <span className={css.quote}>
                       <span className={css.price} style={{ color: directionColor(pct ?? 0, colorMode) }}>{fmtPrice(price)}</span>

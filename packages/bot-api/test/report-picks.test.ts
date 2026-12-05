@@ -2,7 +2,7 @@
  * 每日选股报告 → 自选分组（2026-11-03，离线）：用真实 TradingBridge + 内存 store，
  * 验证建组、加入（物化行）、移出时只删报告自己建的行、文件没变不重复同步。
  */
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -31,8 +31,13 @@ async function groupMembers(bridge: TradingBridge, name: string): Promise<string
 }
 
 describe('report picks → watchlist group', () => {
-  it('解析只收 600795.SH 形式的代码，组名缺省为今日选股', () => {
-    const parsed = parseReportPicks(JSON.stringify({ date: '2026-11-03', picks: [{ symbol: '002541.SZ', name: '鸿路钢构' }, { symbol: '002541' }, {}] }))
+  it('用户导入今日选股时整份拒绝含非法代码的名单', () => {
+    // Given 一份混有非法代码的报告，以及一份有效但没有指定组名的报告。
+    const invalid = { date: '2026-11-03', picks: [{ symbol: '002541.SZ' }, {}] }
+    // When 读取有效名单。
+    const parsed = parseReportPicks(JSON.stringify({ date: '2026-11-03', picks: [{ symbol: '002541.SZ', name: '鸿路钢构' }] }))
+    // Then 只接受完整名单，采用约定的分组名。
+    expect(() => parseReportPicks(JSON.stringify(invalid))).toThrow('invalid symbol')
     expect(parsed).toEqual({ date: '2026-11-03', group: '今日选股', picks: [{ symbol: '002541.SZ', name: '鸿路钢构' }] })
   })
 
@@ -55,27 +60,30 @@ describe('report picks → watchlist group', () => {
     })
   })
 
-  it('建组并加入；文件没变不重复；次日名单变化时移出旧票并删掉报告建的行', async () => {
+  it('用户同步多日选股时保留个人自选并阻止旧日报覆盖新名单', async () => {
+    // Given 空的日报目录和用户自己的自选股票。
     const bridge = makeBridge()
     const { file, stateFile } = await tempFiles()
-    const changed = vi.fn()
-    const options = { bridge, file, stateFile, onChanged: changed }
+    let changes = 0
+    const options = { bridge, file, stateFile, onChanged: () => { changes++ } }
 
     expect(await checkReportPicks(options)).toBeUndefined() // 还没有报告文件
 
-    // 用户自己加的一只，后来也入选
+    // When 新日报收录原有自选及一只新股票。
     await bridge.addWatchlistRow({ market: 'cn', symbol: '600036.SH', name: '招商银行' })
     await writePicks(file, '2026-11-03', ['002541.SZ', '600036.SH'])
+    await utimes(file, new Date('2026-11-03'), new Date('2026-11-03'))
     const first = await checkReportPicks(options)
+    // Then 首次同步物化自选，重复读取不写入，后续仅应用同日或更新的报告。
     expect(first).toMatchObject({ applied: true, added: ['002541.SZ', '600036.SH'], removed: [] })
     expect(await groupMembers(bridge, '今日选股')).toEqual(['002541.SZ', '600036.SH'])
-    expect(changed).toHaveBeenCalledTimes(1)
+    expect(changes).toBe(1)
     expect(JSON.parse(await readFile(stateFile, 'utf8')).addedRows).toEqual(['002541.SZ'])
 
     expect(await checkReportPicks(options)).toBeUndefined() // mtime 没变
 
-    await new Promise(resolve => setTimeout(resolve, 20))
     await writePicks(file, '2026-11-04', ['600558.SH'])
+    await utimes(file, new Date('2026-11-04'), new Date('2026-11-04'))
     const second = await checkReportPicks(options)
     expect(second).toMatchObject({ applied: true, added: ['600558.SH'] })
     expect(second?.removed.slice().sort()).toEqual(['002541.SZ', '600036.SH'])
@@ -83,6 +91,10 @@ describe('report picks → watchlist group', () => {
     const symbols = ((await bridge.watchlistRows()).watchlists.cn ?? []).map(r => r.symbol)
     expect(symbols).not.toContain('002541.SZ') // 报告建的行删掉
     expect(symbols).toContain('600036.SH') // 用户自己的行保留
+    await writePicks(file, '2026-11-03', ['002541.SZ'])
+    await utimes(file, new Date('2026-11-05'), new Date('2026-11-05'))
+    expect(await checkReportPicks(options)).toMatchObject({ applied: false, error: expect.stringContaining('older report') })
+    expect(await groupMembers(bridge, '今日选股')).toEqual(['600558.SH'])
   })
 
   it('文件坏了返回错误、不改状态，修好后照常同步', async () => {

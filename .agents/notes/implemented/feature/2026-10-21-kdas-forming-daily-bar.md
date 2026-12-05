@@ -11,6 +11,8 @@ Status: implemented
 
 ## Decision
 
+报价按市场、标的和行情源取消已经离开的请求，保留最近行情时间。行情表头和模拟持仓估值仅消费归属于当前标的的快照。
+
 `withTickerBar` 从 `QuoteStage.tsx` 抽成纯函数模块 `packages/client-ui-trading/src/client/ticker-bar.ts`，
 QuoteStage 只保留接线（ticker 轮询里 `setKlines(prev => withTickerBar(prev, ticker, { market, interval }))`）。
 抽出的理由是这段判定要按市场本地日、交易时点、级别三路分流，必须能脱离渲染直接覆盖——埋在两行千行的组件里
@@ -23,10 +25,10 @@ QuoteStage 只保留接线（ticker 轮询里 `setKlines(prev => withTickerBar(p
 | 条件 | 行为 |
 |---|---|
 | 空序列 / 快照价非有限正数 / 快照时间无效 | 原样返回 |
-| 非日线级别，或该市场取不到市场本地日（crypto、global） | 并进最后一根（既有语义） |
-| 末根本地日 == 快照本地日 | 并进最后一根：close=价、high/low 取包络、其余字段原样 |
+| 非日线级别，或 crypto、global | 仅当快照在末根的 openTime 至 closeTime 内更新收盘与高低；无级别时等待序列 |
+| 末根本地日 == 快照本地日 | 常规美股及沪港股按有效日内快照更新收盘、高低和可比累计量；已落后的累计量整拍跳过 |
 | 末根本地日 > 快照本地日 | 原样返回（时钟/数据异常，一根都不动） |
-| 末根本地日 < 快照本地日 且 常规时段可交易时点 | 追加一根当日未完成日 K |
+| 从上一工作日（含周五到周一）进入当前可交易时段，快照开高低完整且包含现价 | 用行情源的开高低与现价补当日 K；有中间工作日或真实开高低缺失时等待历史 K 线 |
 | 末根本地日 < 快照本地日 但 常规时段外 | 原样返回（既不能补假 bar，也不能改昨日那根） |
 
 - 交易时点判据复用 `market-status.ts` 的 `getMarketSessionStatus`，取**常规时段白名单**
@@ -36,15 +38,15 @@ QuoteStage 只保留接线（ticker 轮询里 `setKlines(prev => withTickerBar(p
   白名单内——延长时段的价与极值不属于常规日 K，写进日 K 的最高/最低会让按 `(H+L+C)/3` 取典型价的
   指标（KDAS 的 Anchored VWAP）吃到延长时段，这是「把延长时段并进常规日 K」而不是「当日未完成日 K」。
 - 日期口径复用 `market-time.ts`（`MARKET_TIMEZONE` + `marketLocalDay`），本模块不写第二张时区表。
-  `MARKET_TIMEZONE` 为 null 的市场（crypto 7×24、global 跨时区连续交易）没有交易日本地日，回落为既有
-  合并语义，不追加。
-- 追加的 bar：`openTime` = 快照本地日的行情日界（该本地日的 UTC 零点），`open=high=low=close=price`、
-  `volume = ticker.volume ?? 0`、`closeTime = openTime + 1 天 - 1`。用行情日界而不是本地零点，是因为
+  `MARKET_TIMEZONE` 为 null 的市场（crypto 7×24、global 跨时区连续交易）没有交易日本地日，
+  按末根起止时刻合并。
+- 追加的 bar：`openTime` = 快照本地日的行情日界（该本地日的 UTC 零点），`open/high/low 取快照当日字段，close=price`、
+  `volume = 可比累计量（缺失时新柱为 0）`、`closeTime = openTime + 1 天 - 1`。用行情日界而不是本地零点，是因为
   本仓日 K 的两种 openTime 口径（tencent 的「UTC 当日零点锚定，行情日界语义」、yahoo 的当日开盘时刻）
   共享同一条不变量「openTime 的 UTC 日期 == 市场本地日」，而日级指标（KDAS 的 `dayNum`）正是按
   `getUTC*` 读交易日；本地零点会让 cn/hk 的 openTime 落到前一 UTC 日期，把指标眼里的交易日整体挪一天。
 - 级别由调用处传入（`context.interval`），模块不猜：只有 `'1d'` 追加。分钟级、五日级别（`'5d'`）、
-  `'1w'`/`'1M'` 一律只走同日合并——把按日定义的一根 bar 塞进跨多日的周/月线序列里就是伪造。
+  `'1w'`/`'1M'` 按末根起止时刻合并——把按日定义的一根 bar 塞进跨多日的周/月线序列里就是伪造。
   级别经 ref 传进轮询闭包，与同处的 `barSourceRef` 同理：轮询回调不随级别重建，闭包里的级别是请求发出
   时的那一个，不是合并时该用的那一个。
 - 判定时刻取 `ticker.timestamp` 而不是 `Date.now()`：这一拍描述的就是快照时刻，纯函数因此不碰时钟，
@@ -66,13 +68,7 @@ barSourceRef.current, { market, interval }))`——`prev` 是上一拍序列，�
 - 源不一致（`tickerBarMergeable(barSource, snapshot.source)` 不通过，即 bar 与快照来自不同源）→ 原样落地，
   绝不把一个源的价写进另一个源的序列；两端任一未知时按既有口径视为可合并（「还没问到」不等于「不同源」）。
 - 其余情形走 `withTickerBar`：重取序列已带当日那根就只并进末根，缺那根就把当日未完成 bar 补回来。
-- 复原出来的当日 bar **继承上一拍序列的包络**：它本来的开高低收都是当拍价，不继承就会每拍把 high/low 塌回
-  那一刻的价格、之后靠后续 tick 再往外推（图上影线每 30s 收一次再长回来，指标端 KDAS 的
-  `TP=(H+L+C)/3` 读数每拍往回跳、盘中不再单调）。继承口径：open 取上一拍当日的开盘价、high/low 取两边的
-  包络、close 用当拍快照价、volume 优先用快照量（缺省沿用上一拍当日的量）。只在**本拍真的补了一根新 bar**
-  且上一拍末根同属快照的市场本地日时继承——上一拍末根还是昨日真 bar（含换标的后的第一拍、跨日后的第一拍）
-  时不继承，昨日高低点不会被带进今天；重取序列自己已带真实当日那根时，它的开高低收是上游数据，不被合成值
-  覆盖。
+- 上游日线仍止于上一交易日时，复用图上已确认的当日合成 K，再合并本次快照。正式当日 K 到达后以正式开盘及其高低量价为基础。新开一根需具备日内开高低，腾讯 A 股报价的股数换算成手，东财 A 股快照沿用手，腾讯港股沿用股。缺少可信量纲时保留已有量。
 - 换标的的清场 effect 同时把 `lastTickerRef` 置空：上一只标的的价不得被新标的的重取落地复原，等新标的
   自己那一拍 ticker。
 
@@ -80,11 +76,7 @@ barSourceRef.current, { market, interval }))`——`prev` 是上一拍序列，�
 
 - 交易日历仍是既有近似口径（`getMarketSessionStatus` 不含节假日历）：美股节假日的工作日时段内仍会补出
   一根「当日」bar，上游 30s 的 klines 全量重取一到即被真实序列替换（`KLINE_RESYNC_MS`）。
-- 收盘时段（`status.closed`）与美股盘前/盘后（`status.preMarket`/`status.afterHours`）不补当日 bar；
-  常规收盘后当日那根由 30s 全量重取落地（落地前的复原门控见上节）。
-- 复原出来的当日 bar 的包络只延续到「上一拍序列里已有的那根」，来源是 ticker 5s 合并与复原两条路：换标的
-  后的第一拍、当天的第一拍没有可继承的上一拍（开高低收即当拍价），页面刚打开或中途换标的时当日 bar 从
-  那一刻起累积——盘中更早的极值不来自上游，无从恢复。
+- 收盘后历史日线尚未补齐时，保留盘中已确认的当日棒；美股盘前盘后报价不会更新常规日 K。初次打开或切换标的，只有完整且覆盖现价的日内开高低才能生成当日棒。
 
 ## Alternatives considered
 
@@ -111,7 +103,7 @@ barSourceRef.current, { market, interval }))`——`prev` 是上一拍序列，�
 - 纯函数模块无 IO、无时钟、无新依赖。`five-day-series.ts` 的 `tickerBarMergeable` 源一致性门控保持原样，
   五日级别的跨源取价不受影响；指标侧 `computeSource`（`~/.dsh-trading/indicators/custom.json` 的 KDAS）
   一行未改。
-- 测试：`test/ticker-bar.test.ts`（29 例，零 mock、零假时钟）覆盖同日合并、昨日补位、二拍推进、周末、
+- 测试：`test/ticker-bar.test.ts`覆盖同日合并、昨日补位、二拍推进、周末、
   开市前、午休、美股盘前/盘后、crypto、分钟/五日/周线、缺省成交量、无变化同引用、不可变、末根日晚于
   快照日、无效快照，以及 `restoreFormingBar` 的源门控、三种回落、包络继承（含三拍 resync 的
   high 只涨不跌 / low 只跌不涨与「上一拍末根是昨日真 bar 时不继承」）。

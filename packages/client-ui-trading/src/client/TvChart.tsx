@@ -25,9 +25,9 @@ import type {
   Coordinate, IChartApi, ISeriesApi, ISeriesMarkersPluginApi, Logical, LogicalRange, MouseEventParams, SeriesType, Time, UTCTimestamp,
 } from 'lightweight-charts'
 import type { BarPrice, PriceFormatCustom } from 'lightweight-charts'
-import { fmtAxis, priceDigits } from './format.ts'
+import { fmtAxis, fmtChange, fmtPercent, fmtPrice, priceDigits } from './format.ts'
 import { isConstantOutput, shortTitle } from './indicator-readout.ts'
-import { fmtCompact } from './format.ts'
+import { fmtCompact, type CompactLocale } from './format.ts'
 import { AXIS_FONT_FAMILY, AXIS_FONT_SIZE, AXIS_SCALE_MARGIN, axisMinimumWidth, percentLabel, percentLabelCandidates } from './axis-width.ts'
 import { getColorPalette, type ColorMode } from './color-mode.ts'
 import { resolveHistogramBarColor, resolveOutputColor } from './indicator-color.ts'
@@ -39,6 +39,8 @@ import type { Kline } from './types.ts'
 import type { AmvHistory } from '@dshtrading/indicators'
 import { AmvBackground, amvBandsForBars } from './amv-background.ts'
 import { StickLinePrimitive } from './stick-line-primitive.ts'
+import type { ReplayChartFocus } from './replay-chart-focus.ts'
+import styles from './candle-inspector.module.css'
 
 export { isDarkTheme }
 
@@ -117,6 +119,13 @@ export interface TvChartProps {
   readoutIndex: number | null
   /** 十字线悬停的 K 线下标（离场为 null），父级负责 OHLC 读数。 */
   onHoverIndex: (index: number | null) => void
+  candleInspector?: {
+    klines: readonly Kline[]
+    floatShares?: readonly (number | undefined)[] | undefined
+    locale: CompactLocale
+    dateFormat: Intl.DateTimeFormat
+    labels: Record<'open' | 'high' | 'low' | 'close' | 'volume' | 'amount' | 'turnover' | 'amplitude' | 'change' | 'changePercent', string>
+  } | undefined
   /** 区间统计框选模式（2026-09-02）：true 时禁用拖拽平移/缩放，指针框选K线区间。 */
   rangeSelectionMode?: boolean | undefined
   /** 框选提交（逻辑下标闭区间；null = 点击清除）。 */
@@ -125,6 +134,14 @@ export interface TvChartProps {
   selection?: { start: number; end: number } | null | undefined
   /** 策略回测信号标记（可选，issue #41）。 */
   signalMarkers?: readonly ChartSignalMarkerInput[] | undefined
+  replay?: {
+    request: ReplayChartFocus
+    signal: number
+    cross: number
+    target: number
+    signalLabel: string
+    crossLabel: string
+  } | undefined
   /** 知识事件标记（可选，issue #41）。 */
   knowledgeMarkers?: readonly ChartKnowledgeMarkerInput[] | undefined
   /** 悬停标记时回调（null = 离开标记区域；父级负责渲染 Tooltip）。 */
@@ -365,7 +382,46 @@ export function getChartThemeVisualOptions(dark: boolean) {
  */
 export function getChartThemeOptions(dark: boolean) {
   const visual = getChartThemeVisualOptions(dark)
-  return { autoSize: true, ...visual, timeScale: { ...TIME_SCALE_GEOMETRY, ...visual.timeScale } }
+  return { autoSize: true, hoveredSeriesOnTop: false, ...visual, timeScale: { ...TIME_SCALE_GEOMETRY, ...visual.timeScale } }
+}
+
+function CandleInspector({ source, index, side, signals, signalTitle, colorMode }: {
+  source: NonNullable<TvChartProps['candleInspector']>
+  index: number
+  side: 'left' | 'right'
+  signals: readonly { text: string; color: string }[]
+  signalTitle: string
+  colorMode: ColorMode | undefined
+}) {
+  const bar = source.klines[index]
+  if (bar === undefined) return null
+  const previous = source.klines[index - 1]?.close
+  const change = previous && previous > 0 ? bar.close - previous : undefined
+  const percent = previous && previous > 0 ? (bar.close / previous - 1) * 100 : undefined
+  const amplitude = previous && previous > 0 ? (bar.high - bar.low) / previous * 100 : undefined
+  const shares = source.floatShares?.[index]
+  const unsignedPercent = (value: number) => `${value.toFixed(2)}%`
+  const palette = getColorPalette(colorMode)
+  const changeColor = change ? (change > 0 ? palette.upColor : palette.downColor) : undefined
+  const rows = [
+    [source.labels.open, fmtPrice(bar.open)], [source.labels.high, fmtPrice(bar.high)],
+    [source.labels.low, fmtPrice(bar.low)], [source.labels.close, fmtPrice(bar.close)],
+    [source.labels.volume, fmtCompact(bar.volume, source.locale)],
+    ...(bar.amount !== undefined ? [[source.labels.amount, fmtCompact(bar.amount, source.locale)]] : []),
+    ...(shares && shares > 0 ? [[source.labels.turnover, unsignedPercent(bar.volume * 10000 / shares)]] : []),
+    ...(amplitude !== undefined ? [[source.labels.amplitude, unsignedPercent(amplitude)]] : []),
+    [source.labels.change, change === 0 ? fmtPrice(0) : fmtChange(change), changeColor],
+    [source.labels.changePercent, fmtPercent(percent), changeColor],
+  ]
+  return (
+    <div className={styles.inspector} data-dshtrading-candle-inspector="" data-side={side} role="tooltip">
+      <strong>{source.dateFormat.format(bar.openTime)}</strong>
+      <dl>{rows.map(([label, value, color]) => <div key={label}><dt>{label}</dt><dd style={{ color }}>{value}</dd></div>)}</dl>
+      {signals.length > 0 && <div className={styles.signals} aria-label={signalTitle}>
+        {signals.map((item, i) => <span key={i} style={{ color: item.color }}>{item.text}</span>)}
+      </div>}
+    </div>
+  )
 }
 
 function TvChartImpl(props: TvChartProps): React.JSX.Element {
@@ -394,6 +450,8 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
   const [paneTops, setPaneTops] = useState<number[]>([])
   /** 主图悬停清单：这根 K 线的全部信号（只在两个及以上时显示）。 */
   const [signalHover, setSignalHover] = useState<{ index: number; x: number; y: number; signals: Array<{ text: string; color: string }> } | null>(null)
+  const [inspect, setInspect] = useState<{ index: number; side: 'left' | 'right'; key: string } | null>(null)
+  const inspectingBlocked = useRef(false)
   /** 最新 props 快照，供只跑一次的 chart 工厂与事件回调读取。 */
   const propsRef = useRef(props)
   propsRef.current = props
@@ -498,13 +556,26 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
       if (param.logical === undefined || param.time === undefined) {
         propsRef.current.onHoverIndex(null)
         propsRef.current.onMarkerHover?.(null)
+        setInspect(null)
+        setSignalHover(null)
         return
       }
       propsRef.current.onHoverIndex(param.logical)
       propsRef.current.onMarkerHover?.(hitTestMarker(param, propsRef, chart, candles, container, markerMetaRef))
       // 主图一根 K 线上有两个及以上信号（图上只画主标记 +N）：悬停列出这天的全部信号
       const index = Math.round(Number(param.logical))
-      const signals = param.paneIndex === undefined || param.paneIndex === 0 ? signalsAt(propsRef.current.mainOverlays, index) : []
+      const main = param.paneIndex === undefined || param.paneIndex === 0
+      const currentProps = propsRef.current
+      if (main && currentProps.candleInspector && param.point && param.seriesData.has(candles) &&
+        !currentProps.rangeSelectionMode && !inspectingBlocked.current) {
+        const x = param.point.x + chart.priceScale('left').width()
+        const side = x < container.clientWidth / 2 ? 'right' : 'left'
+        setInspect(current => current?.index === index && current.side === side && current.key === currentProps.dataKey
+          ? current : { index, side, key: currentProps.dataKey })
+      } else {
+        setInspect(null)
+      }
+      const signals = main && !currentProps.candleInspector ? signalsAt(currentProps.mainOverlays, index) : []
       setSignalHover((current) => {
         if (signals.length < 2 || param.point === undefined) return current === null ? current : null
         if (current !== null && current.index === index) return current
@@ -682,6 +753,20 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
       }
     }
 
+    if (props.replay) {
+      const { signal, cross, target, signalLabel, crossLabel } = props.replay
+      const signalBar = bars[signal]
+      const crossBar = bars[cross]
+      if (signalBar) markers.push({
+        time: signalBar.time, position: 'aboveBar', color: '#c48717', shape: target === signal ? 'arrowDown' : 'circle',
+        text: signal === cross ? `${crossLabel} · ${signalLabel}` : signalLabel,
+      })
+      if (crossBar && signal !== cross) markers.push({
+        time: crossBar.time, position: 'belowBar', color: '#4b8ff4', shape: target === cross ? 'arrowUp' : 'circle',
+        text: crossLabel,
+      })
+    }
+
     // 按 time 升序排列（与 markers 顺序一致）
     markers.sort((a, b) => (a.time as number) - (b.time as number))
     meta.sort((a, b) => a.index - b.index)
@@ -693,7 +778,30 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
     }
     // 标记消失（切标的/关开关）后悬停详情立即清场。
     if (meta.length === 0) propsRef.current.onMarkerHover?.(null)
-  }, [props.signalMarkers, props.knowledgeMarkers, bars])
+  }, [props.signalMarkers, props.knowledgeMarkers, props.replay, bars])
+
+  const focusedReplay = useRef<{ request: ReplayChartFocus; key: string } | null>(null)
+  useEffect(() => {
+    const chart = chartRef.current
+    const container = containerRef.current
+    const replay = props.replay
+    const target = replay && bars[replay.target]
+    if (!replay || !target) {
+      focusedReplay.current = null
+      if (container) delete container.dataset.dshtradingReplayFocus
+      return
+    }
+    if (!chart || !container) return
+    if (focusedReplay.current?.request === replay.request && focusedReplay.current.key === dataKey) return
+    focusedReplay.current = { request: replay.request, key: dataKey }
+    const other = replay.target === replay.signal ? replay.cross : replay.signal
+    // Keep nearby dates in view together. Distant dates retain an independently clickable anchor.
+    const both = other >= 0 && Math.abs(other - replay.target) <= 32
+    const from = both ? Math.min(other - 4, replay.target - 22) : replay.target - 22
+    const to = both ? Math.max(other + 4, replay.target + 22) : replay.target + 22
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, from), to: Math.min(bars.length - 1 + 4, to) })
+    container.dataset.dshtradingReplayFocus = replay.request.target === 'cross' ? replay.request.signal.crossDate : replay.request.signal.date
+  }, [props.replay, bars, dataKey])
 
   // ---- 右轴镜像数据：top/bottom 包络 = 蜡烛高低 ∪ 主图指标输出（与左轴
   // autoscale 范围完全一致，两轴刻度行对齐的前提），close 序列驱动百分比徽标。
@@ -996,6 +1104,9 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
       onPointerMove={handleRangePointerMove}
       onPointerUp={handleRangePointerUp}
       onPointerCancel={handleRangePointerCancel}
+      onPointerDownCapture={() => { inspectingBlocked.current = true; setInspect(null) }}
+      onPointerUpCapture={() => { inspectingBlocked.current = false }}
+      onPointerLeave={() => { inspectingBlocked.current = false; setInspect(null); setSignalHover(null) }}
       onContextMenu={handleContextMenu}
     >
       {props.axisCaption !== undefined && (
@@ -1006,6 +1117,10 @@ function TvChartImpl(props: TvChartProps): React.JSX.Element {
         >
           {props.axisCaption.text}
         </span>
+      )}
+      {inspect?.key === dataKey && props.candleInspector && !props.rangeSelectionMode && (
+        <CandleInspector source={props.candleInspector} index={inspect.index} side={inspect.side}
+          signals={signalsAt(mainOverlays, inspect.index)} signalTitle={props.signalListTitle ?? 'Signals'} colorMode={props.colorMode} />
       )}
       {signalHover !== null && (
         <div

@@ -5,7 +5,7 @@
  */
 import type { AmvHistory } from '@dshtrading/indicators'
 import type { AccountBalance, DerivativesData, DerivativesHistory, Kline, MarketId, MarketInfo, Order, Orderbook, Position, TickerOutcome, TradeFill, TradeTick } from './types.ts'
-import type { FundamentalsPackage, InstrumentAssetClass, InstrumentForm, SouthboundHoldingHistory } from '@dshtrading/api'
+import type { DividendReplayResult, FormulaReplayResult, FundamentalsPackage, GoldObservation, InstrumentAssetClass, InstrumentForm, SouthboundHoldingHistory } from '@dshtrading/api'
 import type { CustomIndicatorRecord, IndicatorApplyScope, IndicatorInstance } from '@dshtrading/indicators'
 import type { KnowledgeCard } from '@dshtrading/knowledge'
 import type { CustomStrategyRecord, CustomScreenerRecord } from '@dshtrading/strategies'
@@ -47,11 +47,11 @@ export async function fetchMarkets(): Promise<MarketInfo[]> {
 }
 
 /** Batched tickers; per-symbol outcomes are independent (bad codes don't sink the batch). */
-export async function fetchTickers(market: MarketId, symbols: string[], provider?: string): Promise<Record<string, TickerOutcome>> {
+export async function fetchTickers(market: MarketId, symbols: string[], provider?: string, signal?: AbortSignal): Promise<Record<string, TickerOutcome>> {
   const query = new URLSearchParams({ market, symbols: symbols.join(',') })
   // 只在显式指定源时带上：未注册的源由桥以 400 拒绝，不静默换源。
   if (provider !== undefined && provider !== '') query.set('provider', provider)
-  const wire = await getJson<{ tickers: Record<string, TickerOutcome> }>(`/dshtrading/api/tickers?${query.toString()}`)
+  const wire = await getJson<{ tickers: Record<string, TickerOutcome> }>(`/dshtrading/api/tickers?${query.toString()}`, signal)
   return wire.tickers ?? {}
 }
 
@@ -148,7 +148,7 @@ export interface TradeRowsResult<Row> {
 /** BridgeError → 分区语义原因映射（老部署无 code 时按 400 状态回退判服务未挂）。 */
 export function tradeRowsReasonOf(error: unknown): TradeRowsReason {
   if (error instanceof BridgeError) {
-    if (error.code === 'TRADING_NO_TRADE_SERVICE' || error.status === 400) return 'no-trade-service'
+    if (error.code === 'TRADING_NO_TRADE_SERVICE' || (error.status === 400 && !error.code)) return 'no-trade-service'
     if (error.code === 'TRADING_CREDENTIALS_MISSING') return 'credentials-missing'
   }
   return 'unavailable'
@@ -178,7 +178,7 @@ export async function fetchTradeBalances(market: MarketId): Promise<TradeRowsRes
 export async function fetchTradeOpenOrders(market: MarketId): Promise<TradeRowsResult<Order>> {
   try {
     const wire = await getJson<{ ok: boolean; orders: Order[] }>(`/dshtrading/api/trade/orders?market=${market}`)
-    return { rows: Array.isArray(wire.orders) ? wire.orders : [], reason: 'ok' }
+    return Array.isArray(wire.orders) ? { rows: wire.orders, reason: 'ok' } : { rows: null, reason: 'unavailable' }
   } catch (error) {
     return { rows: null, reason: tradeRowsReasonOf(error) }
   }
@@ -188,7 +188,7 @@ export async function fetchTradeOpenOrders(market: MarketId): Promise<TradeRowsR
 export async function fetchTradeFills(market: MarketId): Promise<TradeRowsResult<TradeFill>> {
   try {
     const wire = await getJson<{ ok: boolean; fills: TradeFill[] }>(`/dshtrading/api/trade/fills?market=${market}`)
-    return { rows: Array.isArray(wire.fills) ? wire.fills : [], reason: 'ok' }
+    return Array.isArray(wire.fills) ? { rows: wire.fills, reason: 'ok' } : { rows: null, reason: 'unavailable' }
   } catch (error) {
     return { rows: null, reason: tradeRowsReasonOf(error) }
   }
@@ -204,7 +204,11 @@ export interface GuiOrderInput {
 
 export interface GuiOrderResult {
   order?: Order
+  /** 实盘请求收到模拟回执或已经结束的券商委托，结果在面板按状态显示。 */
+  receiptIssue?: 'simulated' | 'rejected' | 'expired' | 'canceled'
   error?: string
+  /** 宿主或网关回执无法排除已受理，待券商对账。 */
+  uncertain?: boolean
   /**
    * 宿主回带的稳定业务错误码（如 TRADING_APPROVAL_DENIED）。UI 与意图追踪据此
    * 区分「动作已定论（审批拒绝/参数被拒）」与「结果未知（网关/网络失败）」。
@@ -235,12 +239,26 @@ export async function placeGuiOrder(market: MarketId, input: GuiOrderInput, cont
       }),
     })
     const wire = await response.json().catch(() => ({})) as { ok?: boolean; order?: Order; code?: string; message?: string }
-    if (!response.ok || wire.ok !== true || wire.order === undefined) {
-      const msg = wire.message || wire.code || 'Order rejected or service not mounted'
-      console.warn('[dsh-trading] gui order rejected:', wire.code, wire.message)
+    if (!response.ok || wire.ok !== true || typeof wire.order?.id !== 'string' || wire.order.id.trim() === '') {
+      const msg = wire.message || wire.code || `HTTP ${response.status}`
+      console.warn('[dsh-trading] gui order response:', wire.code, wire.message)
       return { error: msg, ...(wire.code === undefined ? {} : { code: wire.code }) }
     }
-    return { order: wire.order }
+    const order = wire.order
+    if (order.dryRun === true) return { receiptIssue: 'simulated' }
+    if (order.dryRun !== false) return { uncertain: true }
+    switch (order.status) {
+      case 'new':
+      case 'filled':
+      case 'partially_filled':
+        return { order }
+      case 'rejected':
+      case 'expired':
+      case 'canceled':
+        return { receiptIssue: order.status }
+      default:
+        return { uncertain: true }
+    }
   } catch (err) {
     return { error: err instanceof Error ? err.message : 'Network request failed' }
   }
@@ -490,6 +508,7 @@ export interface ClientZtStockView {
   brick_trend?: string
   red_bricks?: number
   sells_today?: string[]
+  sell_dates?: Record<string, string[]>
   brick_action?: string
   b1_today?: string
   b1_text?: string
@@ -503,6 +522,8 @@ export interface ClientZtStockView {
   close?: number
   pct_chg?: number
   line?: string
+  white?: number
+  yellow?: number
 }
 
 export interface ClientZtReviewItem {
@@ -532,28 +553,48 @@ export interface ClientZtAmv {
   days_in_state?: number
 }
 
+export interface ZtChartSnapshot {
+  symbol: string
+  bars: { date: string; open: number; high: number; low: number; close: number; volume: number }[]
+}
+
+export interface ZtHkDiagnosisInput {
+  diagnosis: true
+  chartDate?: string
+  chartSnapshot?: ZtChartSnapshot
+}
+
+export interface ZtDailyBar {
+  date: string
+  state: 'forming' | 'closed'
+}
+
 /** 技能不在 / 报错时 available:false + 原因。 */
 export type ClientZtReview =
-  | { available: true; items: ClientZtReviewItem[]; amv: ClientZtAmv | null }
+  | { available: true; items: ClientZtReviewItem[]; amv: ClientZtAmv | null; dailyBar?: ZtDailyBar }
   | { available: false; reason: string }
 
 /** 按每日报告的规则复核几只股票（桥 POST /zt/review）：选股页签的过滤、Z哥诊断卡。请求失败 → null。 */
-export async function runZtReview(codes: readonly string[], source?: string, date?: string): Promise<ClientZtReview | null> {
+export async function runZtReview(codes: readonly string[], source?: string, date?: string, diagnosis?: ZtHkDiagnosisInput, signal?: AbortSignal): Promise<ClientZtReview | null> {
   try {
     const response = await fetch('/dshtrading/api/zt/review', {
       method: 'POST',
+      ...(signal ? { signal } : {}),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         codes,
+        ...diagnosis,
         ...(source !== undefined && source !== '' ? { source } : {}),
         ...(date !== undefined && /^\d{8}$/.test(date) ? { date } : {}),
       }),
     })
     if (!response.ok) return null
-    const wire = await response.json() as { ok?: boolean; available?: boolean; reason?: string; items?: ClientZtReviewItem[]; amv?: ClientZtAmv | null }
+    const wire = await response.json() as { ok?: boolean; available?: boolean; reason?: string; items?: ClientZtReviewItem[]; amv?: ClientZtAmv | null; dailyBar?: ZtDailyBar }
     if (wire.ok !== true) return null
     if (wire.available !== true) return { available: false, reason: wire.reason ?? '' }
-    return { available: true, items: Array.isArray(wire.items) ? wire.items : [], amv: wire.amv ?? null }
+    if (diagnosis && (!wire.dailyBar || !['forming', 'closed'].includes(wire.dailyBar.state) ||
+        wire.dailyBar.date.replaceAll('-', '') !== wire.items?.[0]?.view?.as_of?.replaceAll('-', ''))) return null
+    return { available: true, items: Array.isArray(wire.items) ? wire.items : [], amv: wire.amv ?? null, ...(wire.dailyBar ? { dailyBar: wire.dailyBar } : {}) }
   } catch {
     return null
   }
@@ -563,13 +604,29 @@ export async function runZtReview(codes: readonly string[], source?: string, dat
 /* 每日报告与前向检验（2026-11-04）：「报告」页签                          */
 /* ------------------------------------------------------------------ */
 
-export type ClientReportDays = { available: true; days: string[] } | { available: false; reason: string }
+export type ClientReportDays = { available: true; days: string[]; lastPublished?: string } | { available: false; reason: string }
+
+export type ReportGenerationStatus =
+  | { state: 'idle' | 'running' | 'failed' }
+  | { state: 'generated'; date: string; published: boolean; reason: string }
+  | { state: 'skipped'; reason: string }
+
+export async function reportGeneration(start: boolean, signal: AbortSignal): Promise<ReportGenerationStatus> {
+  const response = await fetch('/dshtrading/api/reports/regenerate', {
+    method: start ? 'POST' : 'GET', signal, cache: 'no-store',
+    ...(start ? { headers: { 'content-type': 'application/json' }, body: '{}' } : {}),
+  })
+  if (!response.ok) throw new Error('Report service unavailable')
+  return await response.json() as ReportGenerationStatus
+}
 
 /** 每日报告（zettaranc 技能 data/YYYY-MM-DD.json，字段见 daily_selection_report.collect_report）。 */
 export interface ClientReport {
   date?: string
   data_date?: string
   generated_at?: string
+  backfilled?: boolean
+  dsh_sync?: { ok?: boolean; error?: string }
   behind_days?: number | null
   amv?: {
     date?: string; state?: string; since?: string; days_in_state?: number; pct_chg?: number; bull_at?: number | null; bear_at?: number | null
@@ -579,12 +636,14 @@ export interface ClientReport {
   holdings?: Array<ClientZtStockView & { code: string; name?: string; sells_today?: string[] }>
   picks?: Array<ClientZtStockView & { code: string; name?: string; sources?: string[]; reasons?: string[] }>
   dropped?: Array<{ code: string; name?: string; sources?: string[]; reason?: string }>
-  dividend?: { total?: number; failed?: number; b1?: Array<ClientZtStockView & { code: string; name?: string }> } | null
+  dividend?: { total?: number; failed?: number; white_above_yellow?: boolean; b1?: Array<ClientZtStockView & { code: string; name?: string }> } | null
   follow_up?: { summary?: Record<string, { count?: number; avg?: number; win_rate?: number; avg_excess?: number }> }
   rules?: { exclude?: string; add?: string; amv?: string }
 }
 
-export type ClientReportDay = { available: true; date: string; report: ClientReport } | { available: false; reason: string }
+export type ClientReportDay =
+  | { available: true; date: string; report: ClientReport; goldObservation?: GoldObservation }
+  | { available: false; reason: string }
 
 export interface ClientForwardGroup {
   days: number
@@ -613,9 +672,25 @@ export type ClientForwardTestResult = { available: true; result: ClientForwardTe
 /** 已有报告的日期（桥 GET /reports，最新在前）。请求失败 → null。 */
 export async function fetchReportDays(signal?: AbortSignal): Promise<ClientReportDays | null> {
   try {
-    const wire = await getJson<{ available?: boolean; days?: string[]; reason?: string }>('/dshtrading/api/reports', signal)
+    const wire = await getJson<{ available?: boolean; days?: string[]; reason?: string; lastPublished?: string }>('/dshtrading/api/reports', signal)
     if (wire.available !== true) return { available: false, reason: wire.reason ?? '' }
-    return { available: true, days: Array.isArray(wire.days) ? wire.days : [] }
+    return { available: true, days: Array.isArray(wire.days) ? wire.days : [], ...(wire.lastPublished ? { lastPublished: wire.lastPublished } : {}) }
+  } catch {
+    return null
+  }
+}
+
+export async function fetchDividendReplay(signal: AbortSignal): Promise<DividendReplayResult | null> {
+  try {
+    return await getJson<DividendReplayResult>('/dshtrading/api/reports/replay', signal)
+  } catch {
+    return null
+  }
+}
+
+export async function fetchFormulaReplay(signal: AbortSignal): Promise<FormulaReplayResult | null> {
+  try {
+    return await getJson<FormulaReplayResult>('/dshtrading/api/reports/replay?dataset=formulas', signal)
   } catch {
     return null
   }
@@ -624,10 +699,11 @@ export async function fetchReportDays(signal?: AbortSignal): Promise<ClientRepor
 /** 一天的报告（桥 GET /reports/day）。请求失败 → null。 */
 export async function fetchReportDay(date: string, signal?: AbortSignal): Promise<ClientReportDay | null> {
   try {
-    const wire = await getJson<{ available?: boolean; date?: string; report?: ClientReport; reason?: string }>(
+    const wire = await getJson<{ available?: boolean; date?: string; report?: ClientReport; goldObservation?: GoldObservation; reason?: string }>(
       `/dshtrading/api/reports/day?${new URLSearchParams({ date }).toString()}`, signal)
     if (wire.available !== true || wire.report === undefined) return { available: false, reason: wire.reason ?? '' }
-    return { available: true, date: wire.date ?? date, report: wire.report }
+    return { available: true, date: wire.date ?? date, report: wire.report,
+      ...(wire.goldObservation ? { goldObservation: wire.goldObservation } : {}) }
   } catch {
     return null
   }

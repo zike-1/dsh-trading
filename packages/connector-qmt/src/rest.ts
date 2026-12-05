@@ -64,14 +64,14 @@ function quotePriceScale(decimalDigits: unknown): number {
 }
 
 export interface QmtRestOptions {
-  gatewayUrl?: string
-  accountId?: string
+  gatewayUrl?: string | undefined
+  accountId?: string | undefined
   fetchImpl?: typeof fetch
 }
 
 export class QmtRestClient {
   readonly gatewayUrl: string
-  readonly accountId?: string
+  readonly accountId: string | undefined
   private readonly fetchImpl: typeof fetch
 
   constructor(options: QmtRestOptions = {}) {
@@ -223,7 +223,7 @@ export class QmtRestClient {
       if (!d.data?.klines) return []
       return d.data.klines.map((l) => {
         const p = l.split(',')
-        const openTime = new Date(p[0].replace(/-/g, '/')).getTime()
+        const openTime = Date.parse(p[0] + 'T00:00:00Z')
         return {
           openTime,
           open: parseFloat(p[1]),
@@ -239,7 +239,7 @@ export class QmtRestClient {
     return []
   }
 
-  async getBalance(accountId?: string): Promise<AccountBalance> {
+  private async accountAssets(accountId?: string) {
     const acc = accountId ?? this.accountId
     if (!acc) {
       throw new TradingServiceError('TRADING_AUTH_FAILED', 'QMT: accountId is required to query balance')
@@ -254,11 +254,24 @@ export class QmtRestClient {
       throw new TradingServiceError('TRADING_EXCHANGE_ERROR', `QMT getBalance failed: ${res.message ?? `code ${res.code}`}`)
     }
 
-    return {
-      currency: res.data.currency ?? 'CNY',
-      available: res.data.cash ?? 0,
-      total: res.data.total_asset ?? res.data.cash ?? 0,
+    if (!Number.isFinite(res.data.cash)) {
+      throw new TradingServiceError('TRADING_EXCHANGE_ERROR', 'QMT asset response is missing available cash')
     }
+    return { ...res.data, currency: res.data.currency ?? 'CNY', cash: res.data.cash! }
+  }
+
+  /** 供 cn_get_balance 读取的券商口径（总资产包含持仓市值）。 */
+  async getBalance(accountId?: string) {
+    const data = await this.accountAssets(accountId)
+    return { currency: data.currency, available: data.cash, total: data.total_asset ?? data.cash }
+  }
+
+  async getBalances(): Promise<AccountBalance[]> {
+    const data = await this.accountAssets()
+    if (!Number.isFinite(data.frozen_cash)) {
+      throw new TradingServiceError('TRADING_EXCHANGE_ERROR', 'QMT asset response is missing frozen cash')
+    }
+    return [{ asset: data.currency, free: data.cash, locked: data.frozen_cash! }]
   }
 
   async getPositions(accountId?: string): Promise<Position[]> {
@@ -282,12 +295,22 @@ export class QmtRestClient {
       throw new TradingServiceError('TRADING_EXCHANGE_ERROR', `QMT getPositions failed: ${res.message ?? `code ${res.code}`}`)
     }
 
-    return res.data.map((p) => ({
-      symbol: toQmtCode(p.stock_code),
-      quantity: p.volume,
-      entryPrice: p.open_price,
-      unrealizedPnl: 0,
-    }))
+    const timestamp = Date.now()
+    return res.data.filter(p => p.volume !== 0).map((p) => {
+      if (!p.stock_code || !Number.isFinite(p.volume) || p.volume < 0 || !Number.isFinite(p.open_price)
+        || !Number.isFinite(p.can_use_volume) || p.can_use_volume < 0 || p.can_use_volume > p.volume) {
+        throw new TradingServiceError('TRADING_EXCHANGE_ERROR', 'QMT returned an invalid cash-equity position')
+      }
+      return {
+        symbol: toQmtCode(p.stock_code),
+        side: 'long',
+        size: p.volume,
+        availableSize: p.can_use_volume,
+        entryPrice: p.open_price,
+        ...(Number.isFinite(p.market_value) && p.market_value > 0 ? { markPrice: p.market_value / p.volume } : {}),
+        timestamp,
+      }
+    })
   }
 
   async placeOrder(creds: { accountId?: string } | undefined, req: OrderRequest): Promise<Order> {

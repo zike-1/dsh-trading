@@ -58,8 +58,10 @@ import { GuiApprovalDeniedError, type GuiApprovalSeat, type GuiLiveAction } from
 import { TtlCache } from './ttl-cache.ts'
 import { mergeActiveBuyPoints, readActiveBuySnapshots, shanghaiDate, type ActiveBuyWire } from './active-buy.ts'
 import type { TdxFormulaRunnerLike, TdxFormulasWire, TdxSelectWire, ZtForwardTestWire, ZtReviewWire } from './tdx-formula.ts'
-import { listReportDays, readReportDay, type ReportDayWire, type ReportDaysWire } from './local-reports.ts'
+import { ZT_HK_DAILY_LIMIT, ZT_HK_SYMBOL, isZtChartDate, readZtChartSnapshot, ztChartSnapshotFromKlines, ztHkDailyBarState, ztHkSnapshotNeedsClose } from './zt-chart-diagnosis.ts'
+import { listReportDays, readDividendReplay, readFormulaReplay, readReportDay, type ReportDayWire, type ReportDaysWire } from './local-reports.ts'
 import { reportDir } from './local-data-config.ts'
+import type { ReportGenerationState } from './tdx-formula.ts'
 
 /** 本桥支持的市场（与连接器服务键一一对应）。 */
 export type MarketId = 'crypto' | 'us' | 'cn' | 'hk' | 'futures' | 'global'
@@ -199,7 +201,7 @@ export function createBridgeHost(services: {
     getTradeService: market => services.tradeRegistry?.active(market)?.service,
     activeProvider: market => services.registry?.active(market)?.provider ?? services.router?.activeProvider(market),
     // 注册表本体透传（2026-10-13）：southboundHoldings / klines / tickers 需要 active + list 两条路径。
-    marketRegistry: services.registry,
+    get marketRegistry() { return services.registry },
     customIndicatorsStore: services.customIndicatorsStore ?? createMemoryCustomIndicatorStore(),
     chartActivationsStore: services.chartActivationsStore ?? createMemoryChartActivationStore(),
     knowledgeStore: services.knowledgeStore ?? createMemoryKnowledgeCardStore(),
@@ -849,6 +851,20 @@ const KLINE_RUNTIME_FAILURE_CODES: ReadonlySet<string> = new Set(['TRADING_NETWO
 const KLINE_RUNTIME_FALLBACK_LIMIT = 1
 
 export class TradingBridge {
+  private reportGeneration: ReportGenerationState = { state: 'idle' }
+
+  reportGenerationStatus(): ReportGenerationState { return this.reportGeneration }
+
+  startReportGeneration(): ReportGenerationState {
+    if (this.reportGeneration.state === 'running') return this.reportGeneration
+    const dir = reportDir()
+    const runner = this.host.tdxFormula
+    if (!dir || !runner?.regenerateReport) return this.reportGeneration = { state: 'failed' }
+    this.reportGeneration = { state: 'running' }
+    void runner.regenerateReport(dir).then(result => { this.reportGeneration = result })
+      .catch(() => { this.reportGeneration = { state: 'failed' } })
+    return this.reportGeneration
+  }
   private readonly symbolsCache = new TtlCache<SymbolInfoWire[]>(SYMBOLS_CACHE_TTL_MS, SYMBOLS_CACHE_MAX)
   /** 搜索时确认过「忽略关键词、总返回全量」的市场：这些市场的搜索在全量缓存里本地过滤。 */
   private readonly queryIgnoredMarkets = new Set<string>()
@@ -1644,10 +1660,18 @@ export class TradingBridge {
     }
   }
 
-  /** 按每日报告的规则复核几只股票（body: { codes, source? }）：选股页签的过滤、Z哥诊断卡。只读。 */
+  /** 选股复核与港股图表诊断共用只读技能入口。 */
   async ztReview(body: unknown): Promise<ZtReviewWire> {
-    const raw = (body ?? {}) as { codes?: unknown; source?: unknown; date?: unknown }
+    const raw = (body ?? {}) as { codes?: unknown; source?: unknown; date?: unknown; diagnosis?: unknown; chartDate?: unknown; chartSnapshot?: unknown }
     const codes = Array.isArray(raw.codes) ? raw.codes.filter((code): code is string => typeof code === 'string') : []
+    if (raw.diagnosis === true) {
+      const symbol = codes[0]?.trim().toUpperCase() ?? ''
+      if (codes.length !== 1 || !ZT_HK_SYMBOL.test(symbol)) throw new BridgeProtocolError(400, 'chart diagnosis requires one Hong Kong stock')
+      if (raw.source !== undefined || raw.date !== undefined) throw new BridgeProtocolError(400, 'chart diagnosis is a current view and cannot take source or date')
+      if (raw.chartDate !== undefined && !isZtChartDate(raw.chartDate)) throw new BridgeProtocolError(400, 'invalid chart date')
+      return await this.#ztHkChartReview(symbol, raw.chartDate, raw.chartSnapshot)
+    }
+    if (raw.chartDate !== undefined || raw.chartSnapshot !== undefined) throw new BridgeProtocolError(400, 'chart data requires diagnosis mode')
     const source = typeof raw.source === 'string' ? raw.source : undefined
     const date = typeof raw.date === 'string' ? raw.date : undefined
     try {
@@ -1656,6 +1680,51 @@ export class TradingBridge {
       if (error instanceof Error && /^invalid (codes|source|date)/.test(error.message)) throw new BridgeProtocolError(400, error.message)
       throw error
     }
+  }
+
+  async #ztHkChartReview(symbol: string, chartDate: string | undefined, input: unknown): Promise<ZtReviewWire> {
+    let snapshot = input === undefined ? undefined : readZtChartSnapshot(input, symbol)
+    if (input !== undefined && snapshot === undefined) throw new BridgeProtocolError(400, 'invalid Hong Kong daily chart snapshot')
+    const snapshotDate = snapshot?.bars.at(-1)?.date
+    if (chartDate !== undefined && snapshotDate !== undefined && snapshotDate !== chartDate) {
+      throw new BridgeProtocolError(400, 'chart date does not match the latest snapshot bar')
+    }
+    const now = new Date()
+    const expectedDate = chartDate ?? snapshotDate
+    if (expectedDate !== undefined && ztHkDailyBarState(expectedDate, now) === 'future') {
+      throw new BridgeProtocolError(400, 'chart date cannot be in the future')
+    }
+    const runner = this.requireTdx()
+    if (snapshotDate === undefined || ztHkSnapshotNeedsClose(snapshotDate, now)) {
+      try {
+        const { klines } = await this.klines('hk', symbol, '1d', String(ZT_HK_DAILY_LIMIT))
+        snapshot = ztChartSnapshotFromKlines(symbol, klines)
+      } catch (error) {
+        return { ok: true, available: false, reason: `Hong Kong daily bars unavailable: ${errorPayload(error).message}` }
+      }
+    }
+    const date = snapshot?.bars.at(-1)?.date
+    if (snapshot === undefined || date === undefined) {
+      return { ok: true, available: false, reason: 'Hong Kong daily bars are missing or invalid' }
+    }
+    const state = ztHkDailyBarState(date, now)
+    if (state === 'future' || (expectedDate !== undefined && date < expectedDate)) {
+      return { ok: true, available: false, reason: `Hong Kong daily bars end on ${date}. The chart date is ${expectedDate ?? 'unknown'}.` }
+    }
+    const reviewed = await runner.review({ codes: [symbol], chartSnapshot: snapshot })
+    if (!reviewed.available) return reviewed
+    const item = reviewed.items[0]
+    if (reviewed.items.length !== 1 || item?.code !== symbol) {
+      return { ok: true, available: false, reason: `Hong Kong diagnosis did not return a result for ${symbol}` }
+    }
+    const view = item.view
+    if (typeof view.error === 'string' && view.error.trim() !== '') {
+      return { ok: true, available: false, reason: view.error }
+    }
+    if (typeof view.as_of !== 'string' || view.as_of.replaceAll('-', '') !== date.replaceAll('-', '')) {
+      return { ok: true, available: false, reason: `Hong Kong diagnosis did not return a result for ${date}` }
+    }
+    return { ...reviewed, dailyBar: { date, state } }
   }
 
   /** 「报告」页签：已有每日报告的日期（最新在前）。 */
@@ -2837,6 +2906,10 @@ export const BRIDGE_WRITE_ROUTES: readonly BridgeWriteRoute[] = [
     handle: async ({ bridge, body }) => ({ status: 200, payload: await bridge.ztReview(body) }),
   },
   {
+    method: 'POST', pathname: '/reports/regenerate', invalidates: [],
+    handle: async ({ bridge }) => ({ status: 200, payload: bridge.startReportGeneration() }),
+  },
+  {
     method: 'POST',
     pathname: '/trade/order',
     invalidates: [],
@@ -2964,8 +3037,12 @@ export async function dispatchBridgeRequest(
         return readResult(await bridge.dataStatus(search.get('symbol') ?? ''))
       case '/reports':
         return readResult(await bridge.reportDays())
+      case '/reports/regenerate':
+        return readResult(bridge.reportGenerationStatus())
       case '/reports/day':
         return readResult(await bridge.reportDay(search.get('date') ?? ''))
+      case '/reports/replay':
+        return readResult(search.get('dataset') === 'formulas' ? await readFormulaReplay() : await readDividendReplay())
       case '/zt/forward-test':
         return readResult(await bridge.ztForwardTest())
       case '/float-history':

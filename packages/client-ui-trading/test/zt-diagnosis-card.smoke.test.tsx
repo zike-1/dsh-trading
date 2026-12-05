@@ -43,6 +43,23 @@ const item = {
 const amv = { date: '2026-11-04', state: 'BEAR', since: '2026-10-27', days_in_state: 7 }
 
 describe('Z哥诊断卡', () => {
+  it('用户查看港股盘中日线时能区分暂定卖点和收盘结论', async () => {
+    // Given 主图最新一根尚未收盘，已有盘中卖点。
+    const hkItem = { ...item, code: '00700.HK', view: { ...item.view, white: 4, yellow: 6, sells_today: ['S2'] } }
+    net.review = { available: true, amv: null, dailyBar: { date: '2026-11-04', state: 'forming' }, items: [hkItem] }
+    // When 在主图打开诊断并生成可复制文本。
+    render(<ZtDiagnosisCard t={t} symbol="00700.HK" onClose={() => {}} />)
+    await screen.findByText('zt.formingSells')
+    const copied = diagnosisPrompt(t, hkItem, null, true)
+    // Then 两处均保留盘中口径和价格与黄白线的关系。
+    expect(screen.getByText(/zt.formingNote/).textContent).toContain('11-04')
+    expect(screen.queryByText('zt.signalSession')).toBeNull()
+    expect(copied).toContain('zt.formingAsOf')
+    expect(copied).toContain('zt.formingSells: S2')
+    expect(copied).toContain('zt.liveAbove')
+    expect(copied).toContain('zt.liveBelow')
+  })
+
   beforeEach(() => {
     net.review = null
     net.reviewArgs = []
@@ -65,20 +82,46 @@ describe('Z哥诊断卡', () => {
     await waitFor(() => { expect(net.reviewArgs).toHaveLength(3) })
   })
 
-  it('各行：剔除原因、B1 连续天数、卖出信号、活跃市值；缺的写破折号', () => {
+  it('用户重新计算遇到单票错误后，再开诊断能恢复最新结果', async () => {
+    // Given 同一只股票已有一次成功诊断，下一次计算因缺少日线而失败。
+    net.review = { available: true, amv, items: [item] }
+    const card = <ZtDiagnosisCard t={t} symbol="600795.SH" onClose={() => {}} />
+    const { unmount } = render(card)
+    await screen.findByText('国电电力')
+    net.review = { available: true, amv, items: [{ ...item, view: { error: '缺少日线' } }] }
+    // When 用户重新计算，看到单票错误后关闭诊断，等数据恢复再打开。
+    fireEvent.click(screen.getByRole('button', { name: 'zt.refresh' }))
+    await screen.findByText('缺少日线')
+    unmount()
+    net.review = { available: true, amv, items: [{ ...item, kept: true }] }
+    render(card)
+    // Then 重开时发起第三次请求，展示恢复后的入选判断。
+    expect(await screen.findByText('zt.kept')).toBeTruthy()
+    expect(screen.queryByText('缺少日线')).toBeNull()
+    expect(net.reviewArgs).toEqual([['600795.SH'], ['600795.SH'], ['600795.SH']])
+  })
+
+  it('用户诊断结果可区分历史信号、当日信号和缺失的持仓条件', () => {
+    // Given 诊断数据带有 B1 连续天数与历史 S1，缺少当日卖点信息。
+    // When 生成卡片各行。
     const lines = Object.fromEntries(diagnosisLines(t, item, amv).map(line => [line.label, line.value]))
+    // Then 有记录的历史卖点与缺少依据的当天状态分别显示。
     expect(lines['zt.label.verdict']).toBe('zt.verdictDropped {"reason":"近5日S1"}')
     expect(lines['zt.label.b1']).toBe('zt.b1Today {"kind":"B1","streak":2} · B1买点 J=-3')
-    expect(lines['zt.label.sells']).toBe('S1')
-    expect(lines['zt.label.flyaway']).toBe('—')
+    expect(lines['zt.sellHistory']).toBe('S1')
+    expect(lines['zt.signalSession']).toBe('—')
+    expect(lines['zt.holdingRule']).toBe('—')
     expect(lines['zt.label.macd']).toBe('zt.none')
     expect(lines['zt.label.amv']).toContain('"state":"amv.bear","days":7')
   })
 
-  it('复制给 Z哥的提问带上整张卡片', () => {
+  it('用户复制给 Z哥的提问带有历史卖点和行情日期', () => {
+    // Given 当前选股复核有一条历史 S1 信号。
+    // When 生成复制给 Z哥的提问。
     const prompt = diagnosisPrompt(t, item, amv)
+    // Then 提问保留卖点类别和行情日期。
     expect(prompt.startsWith('zt.prompt ')).toBe(true)
-    expect(prompt).toContain('zt.label.sells: S1')
+    expect(prompt).toContain('zt.sellHistory: S1')
     expect(prompt).toContain('zt.asOf')
   })
 
@@ -106,12 +149,31 @@ describe('Z哥诊断卡', () => {
     expect(execCommand).toHaveBeenCalledWith('copy')
   })
 
-  it('港股：标出「参考」与局限说明，名称用工作台里的股票名', async () => {
+  it('用户在日报旁查看港股 → 独立浮层显示参考标记与工作台名称', async () => {
+    // Given 港股的上游名称是代码，工作台已有中文名称。
     net.review = { available: true, amv, items: [{ ...item, code: '00700.HK', name: '00700.HK', market: 'HK', notes: ['港股仅作参考'] }] }
+    // When 用户打开港股诊断。
     render(<ZtDiagnosisCard t={t} symbol="00700.HK" name="腾讯控股" onClose={() => {}} />)
+    // Then 诊断挂在独立浮层，保留参考标记并移除重复说明。
     await waitFor(() => { expect(screen.queryByText('腾讯控股')).not.toBeNull() })
     expect(screen.queryByText('zt.hkTag')).not.toBeNull()
-    expect(screen.queryByText(/港股仅作参考/)).not.toBeNull()
+    expect(screen.queryByText(/港股仅作参考/)).toBeNull()
+    expect(screen.getByRole('dialog').parentElement).toBe(document.body)
+    expect(screen.queryByText(/zt\.asOfShort|zt\.disclaimer/)).toBeNull()
+  })
+
+  it('用户查看白线低于黄线的历史收盘 → 分别比较两条线并标出卖点日期与持仓条件', () => {
+    // Given 收盘价位于白黄线之间，S3 是历史信号。
+    const view = { ...item.view, close: 10, white: 9, yellow: 11, sells: ['S3'], sells_today: [], sell_dates: { S3: ['20261102'] },
+      flyaway: '第四块红砖，至少放飞一半', brick_trend: 'RED', red_bricks: 4 }
+    // When 用户查看诊断。
+    const lines = Object.fromEntries(diagnosisLines(t, { ...item, view }, amv).map(line => [line.label, line.value]))
+    // Then 分别说明两条线的位置、卖点日期以及基于持仓的规则。
+    expect(lines['zt.label.line']).toContain('"line":"zt.white","value":9,"relation":"zt.priceAbove"')
+    expect(lines['zt.label.line']).toContain('"line":"zt.yellow","value":11,"relation":"zt.priceBelow"')
+    expect(lines['zt.sellHistory']).toBe('S3 (11-02)')
+    expect(lines['zt.signalSession']).toBe('zt.none')
+    expect(lines['zt.holdingRule']).toBe('zt.fourthBrick')
   })
 
   it('缓存跨天、或跨过收盘（15:30）就失效', () => {

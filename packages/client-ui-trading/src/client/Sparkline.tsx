@@ -11,7 +11,7 @@ function SparklineImpl(props: {
   xFractions?: readonly number[]
   width: number
   height: number
-  up: boolean
+  up: boolean | null
   colorMode?: ColorMode
   /** 可选：昨收参考线（分时走势用；纳入纵向范围，线在它上方 = 高于昨收）。 */
   baseline?: number | undefined
@@ -51,8 +51,9 @@ function SparklineImpl(props: {
   const areaPath = `M ${firstX.toFixed(2)},${height} L ${pts.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(' L ')} L ${lastX.toFixed(2)},${height} Z`
 
   const palette = getColorPalette(colorMode)
-  const strokeColor = span === 0 ? palette.flatColor : up ? palette.upColor : palette.downColor
-  const gradColor = span === 0 ? 'rgba(138, 143, 153, 0.2)' : up ? palette.upAlpha(0.25) : palette.downAlpha(0.25)
+  const neutral = span === 0 || up === null
+  const strokeColor = neutral ? palette.flatColor : up ? palette.upColor : palette.downColor
+  const gradColor = neutral ? 'rgba(138, 143, 153, 0.2)' : up ? palette.upAlpha(0.25) : palette.downAlpha(0.25)
 
   return (
     <svg width={width} height={height} aria-hidden="true" style={{ overflow: 'visible', display: 'block' }}>

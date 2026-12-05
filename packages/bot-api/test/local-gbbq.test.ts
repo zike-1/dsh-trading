@@ -79,12 +79,14 @@ describe('本地通达信 gbbq 读取', () => {
       const bridge = new TradingBridge(createBridgeHost({ legacy: () => undefined }))
       // When 请求里带文件参数，然后破坏源文件重读
       const valid = await dispatchBridgeRequest(bridge, 'GET', '/float-history', new URLSearchParams({ symbol: '601985.SH', file: 'ignored' }))
+      const etf = await dispatchBridgeRequest(bridge, 'GET', '/float-history', new URLSearchParams({ symbol: '588170.SH' }))
       await writeFile(source, 'broken')
       const invalid = await dispatchBridgeRequest(bridge, 'GET', '/float-history', new URLSearchParams({ symbol: '601985.SH' }))
       // Then 正常时带事件，损坏后不保留旧数据
       expect(valid.status).toBe(200)
       expect(valid.payload).toMatchObject({ available: true, sourceFile: source })
       expect((valid.payload as { events: unknown[] }).events).toHaveLength(3)
+      expect(etf.payload).toMatchObject({ available: false, events: [] })
       expect(invalid.payload).toMatchObject({ available: false, events: [] })
     } finally {
       if (previous === undefined) delete process.env.DSH_TRADING_TDX_GBBQ_FILE

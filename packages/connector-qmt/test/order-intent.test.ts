@@ -57,6 +57,33 @@ async function errorOf(run: () => Promise<unknown>): Promise<{ code?: string; me
 }
 
 describe('实盘下单的意图幂等（QMT）', () => {
+  it('user checking an unconfirmed QMT order gets an unavailable result instead of an invented order', async () => {
+    // Given: this QMT gateway has no documented order-query contract.
+    const service = makeService(fakeQmtVenue())
+    // When: reading the single-order and optional bulk capabilities.
+    const error = await errorOf(() => service.getOrder('600519.SH', 'unconfirmed'))
+    // Then: the bridge can distinguish capability absence from a successful empty result.
+    expect(error.code).toBe('TRADING_NOT_IMPLEMENTED')
+    expect('listOpenOrders' in service).toBe(false)
+    expect('listTradeFills' in service).toBe(false)
+  })
+
+  it('user switching a gateway account cannot replay the previous account’s order receipt', async () => {
+    // Given: both connectors use the same isolated ledger and the same fixture gateway.
+    const config = baseConfig()
+    delete config.accountId
+    const venue = fakeQmtVenue()
+    const createFor = (accountId: string) => new QmtTradeService(new CordisContext() as never, {
+      accountId, fetchImpl: venue.fetchImpl, config,
+    })
+    const request = { ...ORDER, dryRun: false, intentId: nextIntentId() }
+    await createFor('fixture-a').placeOrder(request)
+    // When: the gateway client switches accounts while the user retries the same intent.
+    const result = await errorOf(() => createFor('fixture-b').placeOrder(request))
+    // Then: a cross-account replay or a second submission cannot occur.
+    expect(result.code).toBe('TRADING_INTENT_CONFLICT')
+    expect(venue.orders()).toHaveLength(1)
+  })
   it('user 实盘下单没带 intentId：结构化拒绝且网关没有收到请求', async () => {
     // Given 已获授权的 QMT 服务与假网关
     const venue = fakeQmtVenue()

@@ -13,7 +13,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Kline } from '@dshtrading/api'
 import { tdxDir } from './local-data-config.ts'
-import { gbbqSymbol, readLocalDividends, readLocalSplits, type DividendEvent, type SplitEvent } from './local-gbbq.ts'
+import { gbbqSymbol, isAShareStock, readLocalDividends, readLocalSplits, type DividendEvent, type SplitEvent } from './local-gbbq.ts'
+export { isAShareStock } from './local-gbbq.ts'
 
 const RECORD_SIZE = 32
 const DAY_MS = 86_400_000
@@ -30,12 +31,6 @@ const MAX_TAIL_WEEKDAYS = 30
 const OVERLAP_TOLERANCE = 0.0005
 const TAIL_CACHE_MS = 60_000
 
-const STOCK_PREFIXES: Record<string, readonly string[]> = {
-  sh: ['600', '601', '603', '605', '688', '689'],
-  sz: ['000', '001', '002', '003', '300', '301', '302'],
-  bj: ['920', '430', '83', '87', '88'],
-}
-
 /** 通达信 .day 的一根原始 K 线：价格是元，成交量是手。 */
 export interface RawDayBar {
   date: number
@@ -44,6 +39,7 @@ export interface RawDayBar {
   low: number
   close: number
   volume: number
+  amount?: number
 }
 
 /** 场内 ETF：沪市 51/56/58 开头，深市 159 开头。 */
@@ -55,11 +51,6 @@ const ETF_PREFIXES: Record<string, readonly string[]> = {
 function hasPrefix(table: Record<string, readonly string[]>, key: string): boolean {
   const prefixes = table[key.slice(0, 2)] ?? []
   return prefixes.some(prefix => key.slice(2).startsWith(prefix))
-}
-
-/** sh600519 这样的代码是否 A 股个股。 */
-export function isAShareStock(key: string): boolean {
-  return hasPrefix(STOCK_PREFIXES, key)
 }
 
 /** sh510300 这样的代码是否场内 ETF。 */
@@ -85,15 +76,16 @@ export function decodeDayFile(raw: Buffer, kind: 'stock' | 'etf' = 'stock'): Raw
     const valid = date >= 19900101 && date <= 21001231 && close > 0 && high >= low && high >= open && high >= close && low <= open && low <= close
     if (!valid) continue
     const rawVolume = raw.readUInt32LE(offset + 24)
+    const amount = raw.readFloatLE(offset + 20)
     let volume = rawVolume / 100
     if (kind === 'etf' && rawVolume > 0) {
-      const amount = raw.readFloatLE(offset + 20)
       const within = (price: number): boolean => price >= low / scale * 0.98 && price <= high / scale * 1.02
       if (within(amount / rawVolume)) volume = rawVolume / 100
       else if (within(amount / rawVolume / 100)) volume = rawVolume
       else continue
     }
-    bars.push({ date, open: open / scale, high: high / scale, low: low / scale, close: close / scale, volume })
+    bars.push({ date, open: open / scale, high: high / scale, low: low / scale, close: close / scale, volume,
+      ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}) })
   }
   return bars
 }
@@ -164,7 +156,8 @@ function dateToOpenTime(date: number): number {
 export function toKlines(bars: readonly RawDayBar[]): Kline[] {
   return bars.map((bar) => {
     const openTime = dateToOpenTime(bar.date)
-    return { openTime, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume, closeTime: openTime + DAY_MS - 1 }
+    return { openTime, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume,
+      ...(bar.amount !== undefined ? { amount: bar.amount } : {}), closeTime: openTime + DAY_MS - 1 }
   })
 }
 

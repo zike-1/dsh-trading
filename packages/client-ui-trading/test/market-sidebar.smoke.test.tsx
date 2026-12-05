@@ -54,6 +54,7 @@ vi.mock('../src/client/api.ts', async (importOriginal) => {
 })
 
 import { MarketSidebar } from '../src/client/MarketSidebar.tsx'
+import { PALETTES } from '../src/client/color-mode.ts'
 import { setDynamicCatalog } from '../src/client/symbol-catalog.ts'
 
 /** key 直出翻译（断言用 key 而非文案，与词典解耦）。 */
@@ -158,6 +159,7 @@ describe('MarketSidebar 迷你走势编排冒烟', () => {
 
     const points = sparkPoints(view.getByText, '苹果')
     expect(points).toHaveLength(US_5M.length)
+    expect(view.getByText('苹果').closest('button')?.querySelector('polyline')?.getAttribute('stroke')).toBe(PALETTES['red-up'].flatColor)
     const xs = points.map(([x]) => x)
     expect(xs[0]).toBeCloseTo(0, 5)                 // 9:30 ET 开盘 → 左边缘
     // 14:00 ET = 270/390 时段位置；无 xFractions 时序列等距铺满，末点恰为 56
@@ -179,6 +181,7 @@ describe('MarketSidebar 迷你走势编排冒烟', () => {
     const points = sparkPoints(view.getByText, '微软')
     expect(points).toHaveLength(DAILY.length)
     expect(points.map(([x]) => x)).toEqual([0, 28, 56])
+    expect(view.getByText('微软').closest('button')?.textContent).toContain('header.trendDaily')
   })
 
   it('用户按永续形态筛选搜索时，结果只剩永续行并带 TradFi 形态徽标', async () => {

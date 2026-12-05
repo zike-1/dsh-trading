@@ -76,9 +76,10 @@ describe('TvChart 主题热切换选项', () => {
       const full = getChartThemeOptions(dark)
       const hot = getChartThemeVisualOptions(dark)
       // Then 完整选项 = autoSize + 热切换的全部键；差异只在 timeScale（完整选项带满几何，热切换只带边框色）
-      expect(Object.keys(full).sort()).toEqual(['autoSize', ...Object.keys(hot)].sort())
+      expect(Object.keys(full).sort()).toEqual(['autoSize', 'hoveredSeriesOnTop', ...Object.keys(hot)].sort())
+      expect(full.hoveredSeriesOnTop).toBe(false)
       for (const [key, value] of Object.entries(full)) {
-        if (key === 'timeScale' || key === 'autoSize') continue
+        if (key === 'timeScale' || key === 'autoSize' || key === 'hoveredSeriesOnTop') continue
         expect(at(hot, key)).toEqual(value)
       }
       expect(full.timeScale).toEqual({ ...TIME_SCALE_GEOMETRY, borderColor: hot.timeScale.borderColor })

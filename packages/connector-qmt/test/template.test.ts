@@ -37,6 +37,15 @@ function stubFetch(
 }
 
 describe('QmtRestClient 符号与周期映射', () => {
+  it('用户通过备用行情读取日线 → 交易日期以 UTC 零点传给图表', async () => {
+    // Given 备用日线只提供交易日期，网关连接不可用。
+    const { impl } = stubFetch([{ match: 'push2his.eastmoney.com', body: { data: { klines: ['2026-11-24,10,11,12,9,300'] } } }])
+    // When 工作台取一根日 K。
+    const bars = await new QmtRestClient({ fetchImpl: impl }).getKlines('600036.SH', '1d', 1)
+    // Then 开盘锚点及周期结束均按 UTC 日期，独立于宿主机器时区。
+    expect(bars).toEqual([{ openTime: Date.UTC(2026, 10, 24), closeTime: Date.UTC(2026, 10, 25) - 1,
+      open: 10, close: 11, high: 12, low: 9, volume: 300 }])
+  })
   it('代码格式化', () => {
     expect(toQmtCode('600519')).toBe('600519.SH')
     expect(toQmtCode('000001')).toBe('000001.SZ')
@@ -75,6 +84,21 @@ describe('QmtRestClient 交易接口', () => {
       available: 250000.5,
       total: 680000.0,
     })
+    expect(await client.getBalances()).toEqual([{ asset: 'CNY', free: 250000.5, locked: 50000 }])
+  })
+
+  it('user sees broker-reported holdings and the quantity currently available for sale', async () => {
+    // Given: 200 of the 500 shares are available for sale.
+    const { impl } = stubFetch([{ match: '/api/v1/trade/positions', body: { code: 0, data: [
+      { stock_code: '600519.SH', volume: 500, can_use_volume: 200, open_price: 15, market_value: 8000 },
+    ] } }])
+    // When: reading QMT positions through the trade-service data contract.
+    const positions = await new QmtRestClient({ fetchImpl: impl, accountId: 'fixture' }).getPositions()
+    // Then: the UI receives position size, sellable size and a timestamp without fabricated P&L.
+    expect(positions).toEqual([{
+      symbol: '600519.SH', side: 'long', size: 500, availableSize: 200, entryPrice: 15,
+      markPrice: 16, timestamp: expect.any(Number),
+    }])
   })
 
   it('真实提交 A 股委托订单', async () => {

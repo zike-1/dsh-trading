@@ -14,7 +14,7 @@
  *
  * @vitest-environment jsdom
  */
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { MarketLocaleKey } from '../src/client/contract.ts'
 import { OrderPanel } from '../src/client/OrderPanel.tsx'
@@ -72,6 +72,71 @@ const LIMIT_ORDER: GuiOrderInput = { symbol: 'BTCUSDT-SWAP', side: 'buy', type: 
 
 afterEach(() => { cleanup() })
 
+describe('实盘表单的回执和标的隔离', () => {
+  it.each([
+    [true, 'filled', 'trade.orderSimulated'],
+    [false, 'rejected', 'card.order.rejected'],
+    [false, 'canceled', 'trade.orderCanceled'],
+    [false, 'expired', 'trade.orderExpired'],
+    [false, 'unrecognized', 'trade.orderUnknown'],
+  ] as const)('user sees the real outcome for dryRun=%s and status=%s', async (dryRun, status, message) => {
+    // Given: the live endpoint returns an order id but no active live order.
+    const wire = wireStub([() => Response.json({ ok: true, order: { id: 'receipt-1', dryRun, status } })])
+    try {
+      const tracker = createOrderIntentTracker()
+      const view = render(<OrderPanel t={key => key} market="us" symbol="AAPL" colorMode="red-up"
+        onSubmit={input => submitGuiOrder({ market: 'us', input, tracker, place: placeGuiOrder })} />)
+      // When: a user submits the market order.
+      fireEvent.change(view.getByLabelText('trade.quantity'), { target: { value: '7' } })
+      fireEvent.click(view.getByRole('button', { name: 'trade.buy AAPL' }))
+      // Then: show its status and keep the draft for review.
+      await view.findByText(message)
+      expect(view.container.querySelector('[data-state="success"]')).toBeNull()
+      expect((view.getByLabelText('trade.quantity') as HTMLInputElement).value).toBe('7')
+    } finally { wire.restore() }
+  })
+
+  it('user switching instruments gets a fresh draft and only the new quote', () => {
+    // Given: a live limit order has a manually entered price and quantity.
+    const form = (symbol: string, suggestedPrice?: number) => <OrderPanel t={key => key} market="us"
+      symbol={symbol} suggestedPrice={suggestedPrice} colorMode="red-up" onSubmit={async () => ({})} />
+    const view = render(form('AAPL', 200))
+    fireEvent.click(view.getByRole('tab', { name: 'trade.limit' }))
+    fireEvent.change(view.getByLabelText('trade.price'), { target: { value: '198' } })
+    fireEvent.change(view.getByLabelText('trade.quantity'), { target: { value: '7' } })
+    // When: the symbol changes, then the first quote for it arrives.
+    view.rerender(form('MSFT'))
+    fireEvent.click(view.getByRole('tab', { name: 'trade.limit' }))
+    expect((view.getByLabelText('trade.price') as HTMLInputElement).value).toBe('')
+    view.rerender(form('MSFT', 420))
+    // Then: the new quote may prefill the price, while the quantity still needs input.
+    expect((view.getByLabelText('trade.price') as HTMLInputElement).value).toBe('420')
+    expect((view.getByLabelText('trade.quantity') as HTMLInputElement).value).toBe('')
+    expect((view.getByRole('button', { name: '100%' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('user editing a new market keeps its draft when the previous market acknowledges', async () => {
+    // Given: a submission is still in flight on the original instrument.
+    let acknowledge!: (result: GuiOrderResult) => void
+    const inflight = new Promise<GuiOrderResult>(resolve => { acknowledge = resolve })
+    const form = (market: 'us' | 'hk', symbol: string) => <OrderPanel t={key => key} market={market}
+      symbol={symbol} colorMode="red-up" onSubmit={() => inflight} />
+    const view = render(form('us', 'AAPL'))
+    fireEvent.change(view.getByLabelText('trade.quantity'), { target: { value: '7' } })
+    fireEvent.click(view.getByRole('button', { name: 'trade.buy AAPL' }))
+    // When: the user switches market and starts a new draft before the old receipt arrives.
+    view.rerender(form('hk', '00700.HK'))
+    fireEvent.change(view.getByLabelText('trade.quantity'), { target: { value: '100' } })
+    await act(async () => {
+      acknowledge({ order: (await orderReply('previous').json()).order })
+      await inflight
+    })
+    // Then: the old callback neither clears the new quantity nor displays the old id.
+    expect((view.getByLabelText('trade.quantity') as HTMLInputElement).value).toBe('100')
+    expect(view.container.querySelector('[data-state="success"]')).toBeNull()
+  })
+})
+
 describe('GUI 实盘提交身份（当前会话 + 稳定意图）', () => {
   it('user retrying a live order after an unknown result keeps the same intent id', async () => {
     // Given: 第一次提交网关故障（结果未知），第二次会成功
@@ -124,6 +189,52 @@ describe('GUI 实盘提交身份（当前会话 + 稳定意图）', () => {
       // Then: 新意图 + 新订单（成功过的意图不复用）
       expect(second.order?.id).toBe('ord-4')
       expect(wire.calls[1]!.body.intentId).not.toBe(wire.calls[0]!.body.intentId)
+    } finally {
+      wire.restore()
+    }
+  })
+
+  it('user retrying an unconfirmed order after reloading keeps its identity even if a later approval is denied', async () => {
+    // Given: the broker outcome is unknown, another order is submitted, and the tab reloads.
+    const unknown = () => Response.json({ ok: false, code: 'TRADING_INTENT_UNKNOWN' })
+    const wire = wireStub([unknown, () => orderReply('other'), denialReply, () => orderReply('confirmed'), () => orderReply('next')])
+    const input = { market: 'crypto' as const, input: LIMIT_ORDER, sessionId: SESSION, place: placeGuiOrder }
+    try {
+      const firstTracker = createOrderIntentTracker(undefined, sessionStorage)
+      const first = await submitGuiOrder({ ...input, tracker: firstTracker })
+      await submitGuiOrder({ ...input, input: { ...LIMIT_ORDER, quantity: 1 }, tracker: firstTracker })
+
+      // When: the same order is retried, first denied at the gate, then confirmed.
+      const tracker = createOrderIntentTracker(undefined, sessionStorage)
+      const denied = await submitGuiOrder({ ...input, tracker })
+      const confirmed = await submitGuiOrder({ ...input, tracker })
+      await submitGuiOrder({ ...input, tracker })
+
+      // Then: even a later denial cannot erase the initial uncertainty; only a receipt retires the ID.
+      expect([first.uncertain, denied.uncertain]).toEqual([true, true])
+      expect(confirmed.order?.id).toBe('confirmed')
+      expect(wire.calls[2]!.body.intentId).toBe(wire.calls[0]!.body.intentId)
+      expect(wire.calls[3]!.body.intentId).toBe(wire.calls[0]!.body.intentId)
+      expect(wire.calls[4]!.body.intentId).not.toBe(wire.calls[0]!.body.intentId)
+    } finally {
+      wire.restore()
+      sessionStorage.clear()
+    }
+  })
+
+  it('user receiving a success envelope without a broker order id still sees an unconfirmed outcome', async () => {
+    // Given: a truncated gateway receipt is marked successful.
+    const wire = wireStub([() => Response.json({ ok: true, order: {} }), () => orderReply('ack')])
+    const submission = { market: 'crypto' as const, input: LIMIT_ORDER, sessionId: SESSION, tracker: createOrderIntentTracker(), place: placeGuiOrder }
+    try {
+      // When: the user retries the uncertain request.
+      const first = await submitGuiOrder(submission)
+      const next = await submitGuiOrder(submission)
+      // Then: the client never claims an order id and the retry uses the first intent.
+      expect(first.uncertain).toBe(true)
+      expect(first.order).toBeUndefined()
+      expect(next.order?.id).toBe('ack')
+      expect(wire.calls[1]!.body.intentId).toBe(wire.calls[0]!.body.intentId)
     } finally {
       wire.restore()
     }

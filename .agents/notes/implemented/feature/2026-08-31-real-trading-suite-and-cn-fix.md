@@ -31,6 +31,9 @@ Status: implemented
    - 订单申报：真实请求 `POST /api/v1/trade/order`（`stock_code`、`order_type`、`order_side`、`price`、`order_volume`）；
    - 撤单：`POST /api/v1/trade/cancel`；
    - 持仓：`GET /api/v1/trade/positions`。
+   - QMT 实盘台账的账户指纹使用网关客户端实际解析的账户，切换账号时相同意图会被拒绝回放。
+   - QMT 的工作台余额按现金、冻结现金显示；cn_get_balance 保留原有的可用资金及总资产字段。持仓输出总量及券商可卖量，比例卖出按可卖量计算。该 HTTP 网关的委托、成交、单笔查询缺少受支持的读取契约，工作台标注该市场暂不可查询，其他市场成功返回的交易记录仍可查看。
+
 3. **Tiger (`connector-tiger`)**:
    - 基于 Node.js `node:crypto` 实现 TigerOpen 标准 RSA-SHA256 签名算法（`generateTigerSignature`）；
    - 资金查询：真实请求 `POST /gateway`（`method: "user_asset"`），解析真实资产；
@@ -59,6 +62,8 @@ Status: implemented
 - **`dryRun === false && liveTrading`**: 发起真实签名或网关请求，绝无假钱假单。
 
 ---
+
+工作台以市场、标的和交易模式区分委托草稿。报价仅用于对应标的，买入比例取当前市场报价币的可用余额。实盘回执只有明确 dryRun=false、具有订单号且状态为已受理、部分成交或已成交时才显示已送券商；连接器模拟、拒单、撤销、过期分别提示，结果未知时保留原委托意图供查询或重试。
 
 ## 3. 验证与测试
 - 全仓单测覆盖：RSA-SHA256 验签、LongPort 官方规范 HMAC-SHA256 头部签名、IBKR Warning Reply 流程、QMT 网关载荷、Eastmoney/Akshare 量纲。

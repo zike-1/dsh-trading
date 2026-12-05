@@ -486,6 +486,14 @@
   opacity: 0.95;
 }
 
+.sparkPeriod {
+  display: block;
+  text-align: center;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--dsw-futu-text-secondary, #5f6672);
+}
+
 .quote {
   text-align: right;
   display: flex;

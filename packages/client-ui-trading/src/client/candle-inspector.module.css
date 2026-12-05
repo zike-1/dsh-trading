@@ -1,0 +1,49 @@
+.inspector {
+  position: absolute;
+  top: 12px;
+  z-index: 4;
+  width: min(152px, 50%);
+  max-height: calc(100% - 24px);
+  overflow: hidden;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-futu-border-default, #d0d5dd);
+  border-radius: 8px;
+  background: var(--dsw-futu-bg-surface, #fff);
+  color: var(--dsw-futu-text-primary, #1a1e24);
+  box-shadow: 0 3px 12px #0002;
+  white-space: nowrap;
+  pointer-events: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector[data-side="left"] { left: 8px; }
+.inspector[data-side="right"] { right: 8px; }
+
+.inspector strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.inspector dl,
+.inspector dd { margin: 0; }
+
+.inspector dl > div {
+  display: flex;
+  justify-content: space-between;
+  padding-block: 1px;
+  gap: 6px;
+}
+
+.inspector dt { color: var(--dsw-futu-text-secondary, #5f6672); }
+.inspector dd { text-align: right; }
+
+.signals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--dsw-futu-border-default, #d0d5dd);
+}

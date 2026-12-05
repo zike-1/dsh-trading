@@ -38,6 +38,16 @@ const SHARE_CATEGORIES = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12])
 const DIVIDEND_CATEGORY = 1
 const SPLIT_CATEGORY = 11
 const MARKET_PREFIX: Record<number, string> = { 0: 'sz', 1: 'sh', 2: 'bj' }
+const STOCK_PREFIXES: Record<string, readonly string[]> = {
+  sh: ['600', '601', '603', '605', '688', '689'],
+  sz: ['000', '001', '002', '003', '300', '301', '302'],
+  bj: ['920', '430', '83', '87', '88'],
+}
+
+/** 通达信代码是否 A 股个股，剔除 ETF、指数和 B 股。 */
+export function isAShareStock(key: string): boolean {
+  return (STOCK_PREFIXES[key.slice(0, 2)] ?? []).some(prefix => key.slice(2).startsWith(prefix))
+}
 
 const keyBytes = Buffer.from(GBBQ_KEY_BASE64, 'base64')
 const key = Uint32Array.from({ length: keyBytes.length >> 2 }, (_, i) => keyBytes.readUInt32LE(i * 4))
@@ -160,7 +170,7 @@ export async function readLocalFloatHistory(symbol: string): Promise<FloatHistor
   try {
     if (!sourceFile) throw new Error('TDX directory is not configured (local-data.json tdxDir)')
     const key = gbbqSymbol(symbol)
-    if (key === null) throw new Error(`unsupported symbol: ${symbol}`)
+    if (key === null || !isAShareStock(key)) throw new Error(`unsupported stock symbol: ${symbol}`)
     const loaded = await loadGbbq(sourceFile)
     return { available: true, symbol, sourceFile, fileUpdatedAt: loaded.updatedAt, events: loaded.floats.get(key) ?? [] }
   } catch (error) {

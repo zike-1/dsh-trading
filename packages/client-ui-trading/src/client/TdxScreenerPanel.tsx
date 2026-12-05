@@ -15,7 +15,7 @@
  * - 存为分组：写进「通达信·公式名」分组（已存在就追加），复核完成时只存留下的；
  *   不碰报告管理的「今日选股」。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   addHostWatchlistGroupMember,
   createHostWatchlistGroup,
@@ -67,11 +67,12 @@ export function reviewState(item: ClientZtReviewItem | undefined): ReviewState {
 export const REVIEW_BATCH = 120
 
 /** 分批复核后合并；任何一批失败就整体按失败处理（不拿部分结果去筛）。 */
-export async function reviewInBatches(codes: readonly string[], source: string, date: string): Promise<ClientZtReview | null> {
+export async function reviewInBatches(codes: readonly string[], source: string, date: string, signal?: AbortSignal): Promise<ClientZtReview | null> {
   const items: ClientZtReviewItem[] = []
   let amv: Extract<ClientZtReview, { available: true }>['amv'] = null
   for (let start = 0; start < codes.length; start += REVIEW_BATCH) {
-    const part = await runZtReview(codes.slice(start, start + REVIEW_BATCH), source, date)
+    if (signal?.aborted) return null
+    const part = await runZtReview(codes.slice(start, start + REVIEW_BATCH), source, date, undefined, signal)
     if (part === null || !part.available) return part
     items.push(...part.items)
     amv = amv ?? part.amv
@@ -119,6 +120,7 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
   const [result, setResult] = useState<ClientTdxSelect | null | undefined>(undefined)
   const [review, setReview] = useState<ClientZtReview | null | 'loading' | undefined>(undefined)
   const [saveNote, setSaveNote] = useState('')
+  const currentRound = useRef<AbortController | null>(null)
 
   const loadFormulas = async (): Promise<void> => {
     setFormulas('loading')
@@ -130,19 +132,25 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
   }
 
   useEffect(() => { void loadFormulas() }, [])
+  useEffect(() => () => currentRound.current?.abort(), [])
 
   const run = async (): Promise<void> => {
     if (formula === '' || running) return
+    currentRound.current?.abort()
+    const round = new AbortController()
+    currentRound.current = round
     setRunning(true)
     setSaveNote('')
     setResult(undefined)
     setReview(undefined)
     const selected = await runTdxSelect(formula, mainOnly ? MAIN_BOARD : [])
+    if (round.signal.aborted) return
     setResult(selected)
     setRunning(false)
     if (selected !== null && selected.available && selected.picks.length > 0) {
       setReview('loading')
-      setReview(await reviewInBatches(selected.picks.map(pick => pick.code), selected.formula, selected.tradeDate))
+      const reviewed = await reviewInBatches(selected.picks.map(pick => pick.code), selected.formula, selected.tradeDate, round.signal)
+      if (!round.signal.aborted) setReview(reviewed)
     }
   }
 
@@ -159,7 +167,9 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
     if (result === null || result === undefined || !result.available || result.picks.length === 0) return
     const picks = keptPicks ?? result.picks
     if (picks.length === 0) return
+    const round = currentRound.current
     const name = await savePicksToGroup(result.formula, picks)
+    if (round?.signal.aborted) return
     setSaveNote(name === null ? t('screener.saveFailed') : t('screener.saved', { name, count: picks.length }))
   }
 

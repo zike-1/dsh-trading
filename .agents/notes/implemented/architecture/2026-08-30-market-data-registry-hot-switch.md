@@ -66,3 +66,14 @@ TradeService 走独立注册面，铁律 #4 到时再抽象。
   四连接器 dataplane 各增注册表模式用例、client-ui-trading 31 例（createBridgeHost
   3 例：热切换/选中未注册不降级/老部署回退）、模板 8 例（dataplane 三态）。
   `pnpm -r build` / `pnpm -r test` 全绿。
+
+## Windows 桌面宿主的启动顺序
+
+行情桥在请求时读取注册表和路由服务。A 股及港股 bundle 的腾讯数据行使用
+`@dshtrading/connector-tencent/registered-dataplane`，由 Cordis 等待行情注册表后再启动数据行。
+原 `/dataplane` 入口仍支持旧宿主的市场键模式。
+
+Windows `trading-web` 并行启动插件时，旧腾讯入口在注册表就绪前进入市场键模式，
+A 股旧市场键被同花顺占用。工作台的市场列表显示腾讯，报价却返回同花顺凭证错误，
+显式腾讯报价返回 400。以 `cb0ae789` 加本次修改在独立的 Windows 宿主复验，
+A 股默认和显式腾讯批量报价、日线、5 分钟线及港股显式腾讯报价均返回数据。

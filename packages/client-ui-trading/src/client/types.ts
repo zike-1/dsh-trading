@@ -58,6 +58,8 @@ export type { Kline, Ticker, StockFundamentals, DerivativesData, DerivativesHist
 export interface ReferenceSeries {
   closes: number[]
   prevClose: number | undefined
+  /** Trading date of the last point and its previous-close anchor (session-based markets). */
+  sessionDay?: string | undefined
   fetchedAt: number
   /** intraday = 当日/最近交易日分钟线（60s 轮询）；daily = 分钟线不可用时的日 K 降级（TTL 内复用后再重试分钟线）。 */
   mode: 'intraday' | 'daily'

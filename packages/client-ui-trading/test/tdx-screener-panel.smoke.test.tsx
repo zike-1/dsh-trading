@@ -4,7 +4,7 @@
  *
  * @vitest-environment jsdom
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MarketLocaleKey } from '../src/client/contract.ts'
 
@@ -150,6 +150,33 @@ describe('TdxScreenerPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /screener\.saveKept/ }))
     await waitFor(() => { expect(screen.queryByText(/screener\.saved/)).not.toBeNull() })
     expect(net.members).toHaveLength(121)
+  })
+
+  it('用户重跑选股后，迟到的首轮复核不能更改新一轮的名单或续发下一批', async () => {
+    // Given an old round whose first batch has not returned.
+    const picks = Array.from({ length: 121 }, (_, i) => ({ code: `${600000 + i}.SH`, name: `S${i}` }))
+    const selected = { available: true, formula: 'X', tradeDate: '20261104', scanned: 3000, picks }
+    let finish!: (value: unknown) => void
+    net.formulas = { available: true, formulas: [{ code: 'X', name: 'X' }] }
+    net.select = selected
+    net.review = new Promise(resolve => { finish = resolve })
+    render(<TdxScreenerPanel t={t} onClose={() => {}} />)
+    const run = screen.getByRole('button', { name: 'screener.run' }) as HTMLButtonElement
+    await waitFor(() => expect(run.disabled).toBe(false))
+    fireEvent.click(run)
+    await waitFor(() => expect(net.reviewCalls).toEqual([120]))
+    // When the new round finishes first with only the second stock kept.
+    net.select = { ...selected, picks: picks.slice(0, 2) }
+    net.review = { available: true, items: picks.slice(0, 2).map((p, i) => ({
+      ...p, kept: i === 1, reason: '', reasons: [], view: {},
+    })) }
+    fireEvent.click(run)
+    await waitFor(() => expect(screen.queryByText(/"kept":1,"dropped":1/)).not.toBeNull())
+    await act(async () => { finish({ available: true, items: [] }) })
+    fireEvent.click(screen.getByRole('button', { name: /screener\.saveKept/ }))
+    // Then saving uses the new review and the abandoned round issued only its first batch.
+    await waitFor(() => expect(net.members).toEqual([['g1', '600001.SH']]))
+    expect(net.reviewCalls).toEqual([120, 2])
   })
 
   it('技能不可用：照常列出通达信结果并说明原因', async () => {

@@ -13,11 +13,11 @@ import {
   fetchTradePositions, fetchTradeBalances, fetchTradeOpenOrders, fetchTradeFills, placeGuiOrder,
   cancelGuiOrder, fetchSouthboundHoldings, fetchActiveBuy, fetchFundamentals, fetchFloatHistory, type TradeRowsReason,
 } from './api.ts'
-import type { FloatShareEvent } from './float-history.ts'
+import { barFloatShares, type FloatShareEvent } from './float-history.ts'
 import { setHoldingsPanelOpen } from './holdings-store.ts'
 import { tradeModeStore, writeTradeMode } from './trade-mode-store.ts'
 import {
-  createOrderIntentTracker, submitGuiCancel, submitGuiOrder,
+  createOrderIntentTracker, getTabOrderIntentTracker, submitGuiCancel, submitGuiOrder,
   type GuiApprovalContextProps, type OrderIntentTracker,
 } from './gui-approval.ts'
 import { TvChart, toBar } from './TvChart.tsx'
@@ -25,7 +25,7 @@ import { FundamentalsStage } from './FundamentalsStage.tsx'
 import { DerivativesPane } from './DerivativesPane.tsx'
 import { DerivativesStage } from './DerivativesStage.tsx'
 import { OrderbookPane } from './OrderbookPane.tsx'
-import { OrderPanel } from './OrderPanel.tsx'
+import { OrderPanel, orderQuoteCash } from './OrderPanel.tsx'
 import { paperTradingStore } from './paper-trading-store.ts'
 import { computeRangeStats } from './range-stats.ts'
 import { readoutItems } from './indicator-readout.ts'
@@ -59,13 +59,15 @@ import {
   fiveDayTickerProvider, fiveDayVolumeColor, rememberableInterval, tickerBarMergeable, toFiveDayBars, type FiveDayTier,
 } from './five-day-series.ts'
 import { fiveDayVolumeTierBarAux } from './volume-tier-bar-aux.ts'
-import { MARKET_TAB_KEY } from './market-vocab.ts'
+import { MARKET_TAB_KEY, normalizeSymbolInput } from './market-vocab.ts'
 import { SCOPE_MARKETS, normalizeMarketScope, selectApplicableInstances, supportedIntervals } from './indicator-scope.ts'
 import type { SelectionState } from './store.ts'
 import type { ChartState } from './chart-state.ts'
 import type { AccountBalance, DerivativesData, DerivativesHistory, Order, Orderbook, Position, TradeFill, TradeTick } from './types.ts'
 import { colorModeStore, type ColorMode } from './color-mode.ts'
 import { MARKET_INDICES, getMarketSessionStatus, type MarketIndexDef } from './market-status.ts'
+import { marketLocalDay, MARKET_TIMEZONE } from './market-time.ts'
+import { locateReplayBars, replayChartFocus } from './replay-chart-focus.ts'
 import { restoreFormingBar, withTickerBar, type TickerSnapshot } from './ticker-bar.ts'
 import type { Kline, MarketId, Ticker } from './types.ts'
 import { usePoll } from './usePoll.ts'
@@ -197,6 +199,8 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     ? (instrument.market as MarketId)
     : inferMarketFromSymbol(instrument?.symbol)
   const symbol = instrument?.symbol
+  const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
+  const activeReplay = market === 'cn' && replayFocus?.symbol === symbol ? replayFocus : null
   const activeMarket: MarketId = market ?? 'crypto'
 
   const colorMode = useSyncExternalStore(colorModeStore.subscribe, colorModeStore.getSnapshot)
@@ -244,20 +248,23 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     if (market === undefined) return '1d'
     return readInterval(market)
   })
-  const [daily, setDaily] = useState<Kline[] | null>(null)
+  const [dailySeries, setDailySeries] = useState<{ market: MarketId; symbol: string; rows: Kline[] } | null>(null)
+  const daily = dailySeries && dailySeries.market === market && dailySeries.symbol === symbol ? dailySeries.rows : null
   /** Z哥诊断卡（A 股日线工具条按钮）。 */
   const [ztCardOpen, setZtCardOpen] = useState(false)
+  const diagnosisButton = useRef<HTMLButtonElement>(null)
   const [klines, setKlines] = useState<Kline[] | null>(null)
   /** klines 所属级别：切级别后旧的上一级别数据在途期间不得被当成新级别数据消费
    * （五日级别尤其致命——拿日 K 当 1m 分组会算出假的量比档位）。 */
-  const [klinesInterval, setKlinesInterval] = useState<string | null>(null)
-  /** 当前 klines 序列的供数源（桥在 klines 响应里标注；普通级别不跟踪 = undefined）。
-   * 五日级别跨源时 ticker 必须向同一源取价，见 fiveDayTickerProvider。 */
+  const [seriesKey, setSeriesKey] = useState<{ market: MarketId; symbol: string; interval: string } | null>(null)
+  const klinesInterval = seriesKey && seriesKey.market === market && seriesKey.symbol === symbol ? seriesKey.interval : null
+  /** 五日线与港股日线保留实际供数源，以便同源快照更新末根。 */
   const [klinesProvider, setKlinesProvider] = useState<string | undefined>(undefined)
   const [kError, setKError] = useState<string | null>(null)
   /** 当前数据源不提供这个周期、已自动切回日 K 时的一行提示（几秒后消失）。 */
   const [intervalNote, setIntervalNote] = useState<string | null>(null)
-  const [ticker, setTicker] = useState<Ticker | null>(null)
+  const [quote, setQuote] = useState<{ market: MarketId; symbol: string; ticker: Ticker } | null>(null)
+  const ticker = quote !== null && quote.market === market && quote.symbol === symbol ? quote.ticker : null
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [editingIndicator, setEditingIndicator] = useState<string | null>(null)
@@ -302,8 +309,8 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   /** 交易工作台（issue #40）：默认关（安全敏感面）；只读数据 null = 服务未挂载/凭证缺失。 */
   const [tradeDeskOpen, setTradeDeskOpen] = useState<boolean>(() => readTradeDeskOpen())
   /** 右侧栏资产面板（2026-09-05 起取代底部资产抽屉）：默认展开，开关跨会话记忆。 */
-  const [tradePositions, setTradePositions] = useState<Position[] | null>(null)
-  const [tradeBalances, setTradeBalances] = useState<AccountBalance[] | null>(null)
+  const [tradeAccounts, setTradeAccounts] = useState<Partial<Record<MarketId, { positions: Position[] | null; balances: AccountBalance[] | null }>>>({})
+  const accountRequest = useRef<Partial<Record<MarketId, number>>>({})
   const [tradeOrders, setTradeOrders] = useState<Order[] | null>(null)
   const [tradeFills, setTradeFills] = useState<TradeFill[] | null>(null)
   /** 交易面不可用原因（2026-09-04）：positions 为探针，区分「市场未挂交易连接器」与「凭证缺失」。 */
@@ -342,8 +349,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     }
   }, [ticker?.price, symbol])
 
-  const activePositions = tradeMode === 'paper' ? paperTradingStore.getPositions() : tradePositions
-  const activeBalances = tradeMode === 'paper' ? paperTradingStore.getBalances() : tradeBalances
+  const activePositions = tradeMode === 'paper' ? paperTradingStore.getPositions() : tradeAccounts[activeMarket]?.positions
   const activeOrders = tradeMode === 'paper' ? paperTradingStore.getOrders() : tradeOrders
   const activeFills = tradeMode === 'paper' ? paperTradingStore.getFills() : tradeFills
   const paperCash = paperTradingStore.getAccount().cash
@@ -356,19 +362,10 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     return list.find((p) => p.symbol.toUpperCase() === symbol.toUpperCase() && p.side === 'long')
   }, [symbol, activePositions])
 
-  const currentPositionSize = currentPosition?.size ?? 0
+  const currentPositionSize = currentPosition?.availableSize ?? currentPosition?.size ?? 0
 
-  const availableCash = useMemo(() => {
-    if (tradeMode === 'paper') {
-      return paperCash
-    }
-    if (!activeBalances || activeBalances.length === 0) return 0
-    const targetAsset = activeMarket === 'crypto' ? 'USDT' : activeMarket === 'us' ? 'USD' : activeMarket === 'hk' ? 'HKD' : 'CNY'
-    const found = activeBalances.find((b) => b.asset.toUpperCase() === targetAsset.toUpperCase())
-      ?? activeBalances.find((b) => /USD|USDT|CNY|HKD|CASH/i.test(b.asset))
-      ?? activeBalances[0]
-    return found ? found.free : 0
-  }, [tradeMode, paperCash, activeBalances, activeMarket])
+  const availableCash = tradeMode === 'paper' ? paperCash
+    : orderQuoteCash(activeMarket, symbol ?? '', tradeAccounts[activeMarket]?.balances ?? null)
   /** 区间统计：框选模式开 + 已选逻辑下标区间（TvChart 上报，面板消费）。 */
   const [rangeMode, setRangeMode] = useState(false)
   const [rangeSelection, setRangeSelection] = useState<{ start: number; end: number } | null>(null)
@@ -411,6 +408,18 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     if (market !== undefined) setIntervalFor(readInterval(market))
   }, [market])
 
+  const lastReplay = useRef(activeReplay)
+  useEffect(() => {
+    const previous = lastReplay.current
+    lastReplay.current = activeReplay
+    if (activeReplay) {
+      setStageTab('chart')
+      setIntervalFor('1d')
+    } else if (previous && replayChartFocus.getSnapshot() === previous) {
+      replayChartFocus.set(null)
+    }
+  }, [activeReplay])
+
   // 五日级别的能力回落：记忆里的 '5d' 只有在该市场声明的能力并集能诚实提供时才保留
   // （crypto/futures/global 与只声明 800 根 1m 的市场一律回落到日 K 并改写记忆）。
   // 能力并集未到（unknown）时不动——不能把「还没问到」当成「不可得」。
@@ -448,22 +457,26 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
       // 五日级别：永远是 1m 取数 + 客户端按市场时区分组取最近 5 个交易日；响应的
       // provider 是本次实际供数的源（可能不是当前 active 路由——按能力跨源兜底），
       // 记下来供 ticker 同源取价与合流判定。
-      const page = chartInterval === FIVE_DAY_INTERVAL
-        ? await fetchKlinesFrom(market, symbol, '1m', FIVE_DAY_KLINE_LIMIT)
+      const fiveDay = chartInterval === FIVE_DAY_INTERVAL
+      const trackSource = fiveDay || (market === 'hk' && chartInterval === '1d')
+      const page = trackSource
+        ? await fetchKlinesFrom(market, symbol, fiveDay ? '1m' : '1d', fiveDay ? FIVE_DAY_KLINE_LIMIT : DAILY_LIMIT)
         : undefined
-      const rows = page !== undefined
+      const rows = fiveDay && page !== undefined
         ? toFiveDayBars(market, page.klines).map(bar => bar.kline)
-        : await fetchKlines(market, symbol, chartInterval, chartInterval === '1d' ? DAILY_LIMIT : klineLimit(market))
+        : page?.klines ?? await fetchKlines(market, symbol, chartInterval, chartInterval === '1d' ? DAILY_LIMIT : klineLimit(market))
       if (requestRef.current !== request) return
       // 全量替换前的当日 bar 复原：上游缺当日那根时，每拍 resync 都会把 ticker 补出来的当日
       // bar 抹掉、5s 后再补回来，图上蜡烛与指标末点会周期性闪断。prev 一并传进去，让新造的
       // 当日 bar 继承上一拍的包络——否则 high/low 每拍塌回当拍价，影线抽搐、指标读数往回跳。
       // 源一致才复原，非日线级别与源不一致时原样落地（门控在 restoreFormingBar 内部）。
-      setKlines(prev => restoreFormingBar(rows, prev ?? [], lastTickerRef.current, barSourceRef.current, { market, interval: chartInterval }))
+      const source = page?.provider ?? barSourceRef.current
+      const sameSource = source === barSourceRef.current
+      setKlines(prev => restoreFormingBar(rows, sameSource ? prev ?? [] : [], lastTickerRef.current, source, { market, interval: chartInterval }))
       // 1d 下「日 K 参考」与这一拍是同一个 URL、同一份数据：落地时顺带喂头部昨收/涨跌的
       // 参考序列（见下面的日K参考 effect），不再另发第二条 750 根请求。
-      if (chartInterval === '1d') setDaily(rows)
-      setKlinesInterval(chartInterval)
+      if (chartInterval === '1d') setDailySeries({ market, symbol, rows })
+      setSeriesKey({ market, symbol, interval: chartInterval })
       setKlinesProvider(page?.provider)
       setKError(null)
     } catch (error) {
@@ -496,7 +509,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     if (!market || !symbol || chartInterval === '1d') return
     let cancelled = false
     fetchKlines(market, symbol, '1d', DAILY_LIMIT)
-      .then((rows) => { if (!cancelled) setDaily(rows) })
+      .then((rows) => { if (!cancelled) setDailySeries({ market, symbol, rows }) })
       .catch(() => { /* 头部统计缺省 */ })
     return () => { cancelled = true }
   }, [market, symbol, chartInterval])
@@ -569,15 +582,17 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   // 交易台只读轮询（issue #40）：面板开着才拉——关着时这四个响应没有渲染消费者；
   // 实盘例外（风险可见性优先）。positions 为主探针，服务未注册/凭证缺失都置 null。
   const refreshTradeDesk = async (m: MarketId = activeMarket) => {
+    const request = (accountRequest.current[m] ?? 0) + 1
+    accountRequest.current[m] = request
     const [positionRows, balanceRows, orderRows, fillRows] = await Promise.all([
       fetchTradePositions(m),
       fetchTradeBalances(m),
       fetchTradeOpenOrders(m),
       fetchTradeFills(m),
     ])
-    setTradePositions(positionRows.rows)
+    if (accountRequest.current[m] !== request) return
+    setTradeAccounts(previous => ({ ...previous, [m]: { positions: positionRows.rows, balances: balanceRows.rows } }))
     setTradeDataReason(positionRows.reason)
-    setTradeBalances(balanceRows.rows)
     setBalancesDataReason(balanceRows.reason)
     setTradeOrders(orderRows.rows)
     setTradeFills(fillRows.rows)
@@ -592,12 +607,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
    * 提交意图追踪器（一次挂载各一个）：实盘动作的身份 = 官方当前会话 id +
    * 稳定意图 id。未知结果/网络失败重试续用同一意图；参数变化、成功或主动新动作轮换。
    */
-  const orderIntentRef = useRef<OrderIntentTracker | null>(null)
   const cancelIntentRef = useRef<OrderIntentTracker | null>(null)
-  const orderIntentTracker = (): OrderIntentTracker => {
-    orderIntentRef.current ??= createOrderIntentTracker()
-    return orderIntentRef.current
-  }
   const cancelIntentTracker = (): OrderIntentTracker => {
     cancelIntentRef.current ??= createOrderIntentTracker()
     return cancelIntentRef.current
@@ -628,7 +638,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
       market: activeMarket,
       input,
       sessionId: guiSessionId?.(),
-      tracker: orderIntentTracker(),
+      tracker: getTabOrderIntentTracker(),
       place: placeGuiOrder,
     }).then((res) => {
       // 下单成功（真交易）→ 自动展开资产面板看最新委托，并立即刷新账户面。
@@ -666,12 +676,12 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   // 换标的：立即清场
   useEffect(() => {
     setKlines(null)
-    setKlinesInterval(null)
+    setSeriesKey(null)
     setKlinesProvider(undefined)
     // 上一只标的的快照不得被新标的的重取落地复原——换标的后等新标的自己的 ticker。
     lastTickerRef.current = null
-    setDaily(null)
-    setTicker(null)
+    setDailySeries(null)
+    setQuote(null)
     setHoverIndex(null)
     setKError(null)
     setDerivatives(null)
@@ -687,33 +697,40 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   // 三处取数共用的 ref，赋值点紧邻 activeProvider（下面的推导要有 providers 与状态）：
   // barSourceRef / barIntervalRef 供 ticker 合并判源与判级别，lastTickerRef 供 resync 复原当日 bar。
   const activeProvider = market === undefined ? undefined : providers[market]
-  barSourceRef.current = klinesInterval === FIVE_DAY_INTERVAL ? (klinesProvider ?? activeProvider) : activeProvider
+  const seriesProvider = klinesInterval === FIVE_DAY_INTERVAL || (market === 'hk' && klinesInterval === '1d') ? klinesProvider : undefined
+  barSourceRef.current = seriesProvider ?? activeProvider
   barIntervalRef.current = klinesInterval
 
   // ticker 轮询：头部价格 + 尾随合并最后一根 K 线。global 按需（见 quote-budget.ts）。
   // 五日级别的 bar 来自非 active 的源（按能力跨源兜底）时，该级别的价格也向同一源取，
   // 否则两个源会混进同一根 bar；bar 源与 active 相同时不多发一个请求——始终只有这一条
   // ticker 轮询，只是它按当前级别选源。
-  usePoll(async () => {
+  const requestProvider = fiveDayTickerProvider(seriesProvider, activeProvider)
+  const tickerSource = requestProvider ?? activeProvider
+  const hkChartBars = market === 'hk' && chartInterval === '1d' && klinesInterval === '1d' ? klines : null
+  const diagnosisLastBar = (hkChartBars ?? daily)?.at(-1)
+  const diagnosisDate = diagnosisLastBar
+    ? marketLocalDay(market === 'hk' ? 'Asia/Hong_Kong' : 'Asia/Shanghai', diagnosisLastBar.openTime)
+    : undefined
+  usePoll(async (signal) => {
     if (market === undefined || symbol === undefined) return
-    const active = providers[market]
-    const barProvider = klinesInterval === FIVE_DAY_INTERVAL ? klinesProvider : undefined
-    const requestProvider = fiveDayTickerProvider(barProvider, active)
     try {
-      const outcome = await fetchTickers(market, [symbol], requestProvider)
+      const outcome = await fetchTickers(market, [symbol], requestProvider, signal)
+      if (signal.aborted) return
       const result = outcome[symbol]
       if (result?.ok) {
         // 合并判据：图上这条序列解析出的源与 ticker 本次取数的源一致才合并；任一端未知
         // 时维持现行 5s 合并行为——「还没问到」不等于「不同源」。
-        const tickerSource = requestProvider ?? active
+        const previous = lastTickerRef.current
+        if (previous !== null && previous.source === tickerSource && previous.ticker.timestamp > result.ticker.timestamp) return
         // 记下这一拍的快照与源：resync 全量重取落地时用它复原当日未完成 bar。
         lastTickerRef.current = { ticker: result.ticker, source: tickerSource }
-        setTicker(result.ticker)
+        setQuote({ market, symbol, ticker: result.ticker })
         if (!tickerBarMergeable(barSourceRef.current, tickerSource)) return
-        setKlines(prev => prev === null ? prev : withTickerBar(prev, result.ticker, { market, interval: barIntervalRef.current }))
+        setKlines(prev => signal.aborted || prev === null ? prev : withTickerBar(prev, result.ticker, { market, interval: barIntervalRef.current, source: tickerSource }))
       }
     } catch { /* 下轮再试 */ }
-  }, residentPollMs(market, TICKER_POLL_MS), [market, symbol])
+  }, residentPollMs(market, TICKER_POLL_MS), [market, symbol, requestProvider, tickerSource])
 
   // 新闻情报流轮询（issue #37）：处于 news/announcements 或开启事件图钉时 60s 轮询；symbol/market 变化时立即重拉。
   const NEWS_POLL_MS = 60000
@@ -901,21 +918,22 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   // ZXB1 的买入砖要逐根换手率（DYNAINFO(37)），K 线里没有，用成交量 ÷ 流通股本还原。优先用
   // 本机通达信的历史股本；没有时回落最新流通股本。只在它上图且是 A 股时各取一次。
   const needsFloatShares = market === 'cn' && applicableInstances.some(instance => instance.id === ZXB1_INDICATOR_ID)
+  const needsFloatHistory = market === 'cn' && (chartInterval === '1d' || needsFloatShares)
   const [floatShares, setFloatShares] = useState<number | undefined>(undefined)
   const [floatHistory, setFloatHistory] = useState<readonly FloatShareEvent[] | undefined>(undefined)
   useEffect(() => {
     setFloatShares(undefined)
     setFloatHistory(undefined)
-    if (!needsFloatShares || market === undefined || symbol === undefined) return
+    if ((!needsFloatShares && !needsFloatHistory) || market === undefined || symbol === undefined) return
     const controller = new AbortController()
-    void fetchFundamentals(market, symbol, controller.signal).then((fundamentals) => {
+    if (needsFloatShares) void fetchFundamentals(market, symbol, controller.signal).then((fundamentals) => {
       if (!controller.signal.aborted) setFloatShares(fundamentals?.stock?.floatShares)
     })
-    void fetchFloatHistory(symbol, controller.signal).then((events) => {
+    if (needsFloatHistory) void fetchFloatHistory(symbol, controller.signal).then((events) => {
       if (!controller.signal.aborted) setFloatHistory(events)
     })
     return () => { controller.abort() }
-  }, [needsFloatShares, market, symbol])
+  }, [needsFloatShares, needsFloatHistory, market, symbol])
 
   // 指标调度：适用实例 × 图表序列 × 外部序列 → 渲染输入（symbol visibility + 适用范围
   // 双重过滤后的实例才参与计算与绘制；主图与副图同规则）。声明了 aux 的实例另需外部
@@ -954,19 +972,37 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     })), [indicatorGroups, t])
 
   const bars = useMemo(() => seriesKlines?.map(toBar) ?? [], [seriesKlines])
+  const replayBars = useMemo(() => activeReplay && chartInterval === '1d' && klinesInterval === '1d'
+    ? locateReplayBars(bars, activeReplay) : null, [activeReplay, chartInterval, klinesInterval, bars])
+  const replayChart = useMemo(() => activeReplay && replayBars ? {
+    request: activeReplay,
+    ...replayBars,
+    signalLabel: t('replay.signalDate'),
+    crossLabel: t('replay.crossDate'),
+  } : undefined, [activeReplay, replayBars, t])
 
   const readoutIndex = hoverIndex ?? (seriesKlines !== null && seriesKlines.length > 0 ? seriesKlines.length - 1 : null)
-  const readoutCandle = seriesKlines !== null && readoutIndex !== null ? seriesKlines[readoutIndex] : undefined
-  // 读数行昨收跟随十字光标：悬停历史K线取当前周期序列的前一根收盘价（日K下即该日
-  // 昨收）；未悬停或悬停最新一根沿用官方锚点 ticker.prevClose（日K补齐滞后时序列
-  // 倒数第二根会错位一个交易日，见上方 stats 注释）；序列首根无前一根则留空。
-  const readoutPrevClose = seriesKlines === null || readoutIndex === null
-    ? stats.prevClose
-    : readoutIndex <= 0
-      ? undefined
-      : readoutIndex >= seriesKlines.length - 1
-        ? stats.prevClose
-        : seriesKlines[readoutIndex - 1]?.close
+  const readoutCandle = seriesKlines?.at(-1)
+  const candleInspector = useMemo(() => {
+    if (seriesKlines === null) return undefined
+    const intraday = INTRADAY_INTERVALS.has(chartInterval)
+    const timeZone = market ? MARKET_TIMEZONE[market] ?? undefined : undefined
+    return {
+      klines: seriesKlines,
+      floatShares: chartInterval === '1d' && floatHistory ? barFloatShares(seriesKlines, floatHistory) : undefined,
+      locale: numLocale,
+      dateFormat: new Intl.DateTimeFormat(numLocale, {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short',
+        ...(intraday ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : {}),
+      }),
+      labels: {
+        open: t('chart.candle.open'), high: t('chart.candle.high'), low: t('chart.candle.low'),
+        close: t('chart.candle.close'), volume: t('chart.candle.volume'), amount: t('chart.candle.amount'),
+        turnover: t('chart.candle.turnover'), amplitude: t('chart.candle.amplitude'),
+        change: t('chart.candle.change'), changePercent: t('chart.candle.changePercent'),
+      },
+    }
+  }, [chartInterval, floatHistory, market, numLocale, seriesKlines, t])
 
   // 所有当前市场可用的指标（供底部词条栏横向快捷展示；决策 5：definition.markets
   // 白名单过滤，如港股通持股比例不出现在 crypto/us/cn 的词条带）
@@ -1191,7 +1227,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
       {/* 统计行情概览（图表页签专属：基本面页签有自己的信息网格） */}
       {viewTab === 'chart' && (
         <div className={css.stats}>
-          <span className={css.stat}><label>{t('quote.prevClose')}</label>{fmtPrice(readoutPrevClose)}</span>
+          <span className={css.stat}><label>{t('quote.prevClose')}</label>{fmtPrice(stats.prevClose)}</span>
           <span className={css.stat}><label>{t('quote.open')}</label>{fmtPrice(readoutCandle?.open)}</span>
           <span className={css.stat}><label>{t('quote.high')}</label>{fmtPrice(readoutCandle?.high)}</span>
           <span className={css.stat}><label>{t('quote.low')}</label>{fmtPrice(readoutCandle?.low)}</span>
@@ -1221,6 +1257,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
                 className={css.intervalTab}
                 data-active={entry === chartInterval ? 'true' : undefined}
                 onClick={() => {
+                  if (entry !== '1d' && activeReplay) replayChartFocus.set(null)
                   setIntervalFor(entry)
                   writeInterval(market, entry)
                 }}
@@ -1234,6 +1271,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
           {/* Z哥诊断：技能按每日报告规则算出的要点卡（只读，不用大模型；A 股） */}
           {(market === 'cn' || market === 'hk') && symbol !== undefined && (
             <button
+              ref={diagnosisButton}
               type="button"
               className={css.pickerButton}
               data-active={ztCardOpen ? 'true' : undefined}
@@ -1395,6 +1433,11 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
 
       {viewTab === 'chart' && kError !== null && <div className={css.error}>{t('quote.loadFailedColon', { error: kError })}</div>}
       {viewTab === 'chart' && intervalNote !== null && <div role="status" className={css.intervalNote} data-dshtrading-interval-note="">{intervalNote}</div>}
+      {viewTab === 'chart' && replayChart !== undefined && replayChart.target < 0 && (
+        <div role="status" className={css.intervalNote}>{t('replay.dateUnavailable', {
+          date: activeReplay?.target === 'cross' ? activeReplay.signal.crossDate : activeReplay?.signal.date,
+        })}</div>
+      )}
       {viewTab === 'chart' && market === 'cn' && chartInterval !== '1d' && visibleInstances.some(instance => instance.id === 'amv-regime') && (
         <div role="status" style={{ fontSize: 11, padding: '4px 12px' }}>{t('amv.dailyOnly')}</div>
       )}
@@ -1419,6 +1462,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
                 subIndicators={subIndicators}
                 readoutIndex={readoutIndex}
                 onHoverIndex={setHoverIndex}
+                candleInspector={candleInspector}
 
                 rangeSelectionMode={rangeMode}
                 selection={rangeSelection}
@@ -1431,6 +1475,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
                 signalListTitle={t('chart.signalList')}
                 liveText={t('indicator.live')}
                 onBarContextMenu={openKdasMenu}
+                replay={replayChart}
               />
             )}
             {kdasMenu !== null && seriesKlines !== null && market !== undefined && symbol !== undefined && (() => {
@@ -1501,7 +1546,9 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
               )
             })()}
             {ztCardOpen && (market === 'cn' || market === 'hk') && symbol !== undefined && (
-              <ZtDiagnosisCard t={t} symbol={symbol} name={instrument?.name} onClose={() => { setZtCardOpen(false) }} />
+              <ZtDiagnosisCard key={`${market}:${symbol}`} t={t} symbol={market === 'hk' ? normalizeSymbolInput('hk', symbol) : symbol} name={instrument?.name}
+                anchor={diagnosisButton.current} chartDate={diagnosisDate} chartBars={hkChartBars}
+                onClose={() => { setZtCardOpen(false) }} />
             )}
             {rangeMode && rangeStats !== null && (
               <div className={css.rangePanel} role="dialog" aria-label={t('quote.rangeStats')}>

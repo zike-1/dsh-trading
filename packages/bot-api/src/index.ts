@@ -221,9 +221,13 @@ export function apply(ctx: Context): void {
     // registry-first（2026-08-30 注册表模式）：每请求经注册表按路由当前值解析——
     // settings 切换交易所 GUI 即刻生效（热切换）；注册表缺席回退旧市场键直读。
     const host = createBridgeHost({
-      registry: webCtx.get('tradingMarketDataRegistry', false) as MarketDataRegistryLike | undefined,
+      get registry() {
+        return resolveHostService('tradingMarketDataRegistry') as MarketDataRegistryLike | undefined
+      },
       tradeRegistry: webCtx.get('tradingTradeRegistry', false) as TradeRegistryLike | undefined,
-      router: webCtx.get('tradingMarketRouter', false) as { activeProvider(m: string): string | undefined } | undefined,
+      get router() {
+        return resolveHostService('tradingMarketRouter') as { activeProvider(m: string): string | undefined } | undefined
+      },
       legacy: market => webCtx.get(MARKET_SERVICE_KEYS[market]) as MarketDataService | undefined,
       customIndicatorsStore,
       chartActivationsStore,

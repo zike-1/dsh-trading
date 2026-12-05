@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest'
 import { resolveConfig, type Context } from '@deepseek-ai/cordis'
 import * as dataplane from '../src/dataplane.ts'
+import * as registeredDataplane from '../src/registered-dataplane.ts'
 import {
   marketDataKey,
   TRADING_CN_MARKET_DATA_KEY,
@@ -48,12 +49,15 @@ const plugin = (dataplane as unknown as { default?: unknown }).default ?? datapl
 
 describe('Tencent 连接器数据面行的 loader 解析面', () => {
   it('用户环境按子路径包名挂行时 dataplane 入口自己导出 apply 与 Config', () => {
-    // Given: cn/hk 两个 patch 行都写 @dshtrading/connector-tencent/dataplane → loader 只读 lib/dataplane.js
+    // Given: 宿主 bundle 与旧部署从各自的子路径加载插件
     // When: 检查子入口导出面
     // Then: apply 与 Config 都在（缺 Config 时行 config 无 schema 可补默认值）
     expect(typeof dataplane.apply).toBe('function')
     expect(dataplane.Config).toBeDefined()
     expect(dataplane.inject).toEqual([])
+    expect(typeof registeredDataplane.apply).toBe('function')
+    expect(registeredDataplane.Config).toBe(dataplane.Config)
+    expect(registeredDataplane.inject).toEqual(['tradingMarketDataRegistry'])
   })
 
   it('用户 cn 行只写 market: cn 时 loader 补全闸门默认值', () => {

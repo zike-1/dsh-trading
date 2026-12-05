@@ -41,7 +41,7 @@ export interface GuiApprovalContextProps {
 }
 
 /** 一次提交的结局分类（决定意图 id 是否续用）。 */
-export type GuiOrderOutcome = 'success' | 'rejected' | 'unknown'
+export type GuiOrderOutcome = 'success' | 'rejected' | 'venue-terminal' | 'unknown'
 
 /** UUID v4 形状的回退生成（非安全上下文/裸 jsdom 里 `crypto.randomUUID` 可能缺席）。 */
 function fallbackIntentId(): string {
@@ -91,12 +91,22 @@ export function guiCancelActionKey(market: MarketId, orderId: string): string {
 /**
  * 结果分类：
  *   - `success`：订单已落地（意图完成，下次换新）；
- *   - `rejected`：宿主给了业务错误码（动作已定论，下次换新）；
- *   - `unknown`：网络/网关失败、无码失败（结果未知，重试必须续用同一意图）。
+ *   - `rejected`：已知在报单前被拒绝；
+ *   - `unknown`：上游异常、未决台账、断连及其他无法确认的结果。
  */
 export function classifyGuiOrderResult(result: GuiOrderResult): GuiOrderOutcome {
   if (result.order !== undefined) return 'success'
-  return result.code === undefined ? 'unknown' : 'rejected'
+  if (result.receiptIssue === 'simulated') return 'rejected'
+  if (result.receiptIssue !== undefined) return 'venue-terminal'
+  switch (result.code) {
+    case GUI_APPROVAL_DENIED:
+    case 'TRADING_LIVE_TRADING_DISABLED':
+    case 'TRADING_NO_TRADE_SERVICE':
+    case 'TRADING_INTENT_REQUIRED':
+      return 'rejected'
+    default:
+      return 'unknown'
+  }
 }
 
 /** 意图追踪器：把「未决重试续用 / 定论后轮换」的规则收在一处。 */
@@ -104,7 +114,7 @@ export interface OrderIntentTracker {
   /** 取本次提交（指纹 key）应使用的意图 id。 */
   begin(key: string): string
   /** 记录本次提交的结局。 */
-  settle(outcome: GuiOrderOutcome): void
+  settle(key: string, intentId: string, outcome: GuiOrderOutcome): GuiOrderOutcome
 }
 
 /**
@@ -112,20 +122,46 @@ export interface OrderIntentTracker {
  * @param mint - 生成新意图 id 的函数（缺省 {@link createOrderIntentId}）。
  * @returns 追踪器：未决（unknown）且指纹未变的再次 begin 续用同一 id，其余情形换新。
  */
-export function createOrderIntentTracker(mint: () => string = createOrderIntentId): OrderIntentTracker {
-  let pending: { key: string; intentId: string } | undefined
+export function createOrderIntentTracker(mint: () => string = createOrderIntentId, storage?: Storage): OrderIntentTracker {
+  const pending = new Map<string, { id: string; uncertain: boolean }>()
+  const storageKey = (key: string) => 'dshtrading.pending-order.v1:' + key
   return {
     begin(key) {
-      if (pending !== undefined && pending.key === key) return pending.intentId
-      pending = { key, intentId: mint() }
-      return pending.intentId
+      const existing = pending.get(key)
+      if (existing) {
+        existing.uncertain = true
+        return existing.id
+      }
+      let saved: string | null = null
+      try { saved = storage?.getItem(storageKey(key)) ?? null } catch { /* private browser storage */ }
+      const id = saved || mint()
+      pending.set(key, { id, uncertain: Boolean(saved) })
+      try { storage?.setItem(storageKey(key), id) } catch { /* retain the in-memory tracker */ }
+      return id
     },
-    settle(outcome) {
-      // unknown：提交身份仍悬着（同一笔可能已经在路上），保留给重试。
-      if (outcome === 'unknown') return
-      pending = undefined
+    settle(key, id, outcome) {
+      const existing = pending.get(key)
+      if (!existing || existing.id !== id) return outcome
+      // 后一次审批被拒也不能证明前次未知委托未被受理。
+      if (outcome === 'unknown' || (existing.uncertain && outcome === 'rejected')) {
+        existing.uncertain = true
+        return 'unknown'
+      }
+      pending.delete(key)
+      try {
+        if (storage?.getItem(storageKey(key)) === id) storage.removeItem(storageKey(key))
+      } catch { /* storage is optional */ }
+      return outcome
     },
   }
+}
+
+let tabOrderIntents: OrderIntentTracker | undefined
+
+export function getTabOrderIntentTracker(): OrderIntentTracker {
+  let storage: Storage | undefined
+  try { storage = window.sessionStorage } catch { /* restricted browser */ }
+  return tabOrderIntents ??= createOrderIntentTracker(createOrderIntentId, storage)
 }
 
 export interface GuiOrderSubmission {
@@ -145,14 +181,15 @@ export interface GuiOrderSubmission {
  */
 export async function submitGuiOrder(submission: GuiOrderSubmission): Promise<GuiOrderResult> {
   const { market, input, sessionId, tracker, place } = submission
-  const intentId = tracker.begin(guiOrderActionKey(market, input))
+  const key = guiOrderActionKey(market, input)
+  const intentId = tracker.begin(key)
   try {
     const result = await place(market, input, { ...(sessionId === undefined ? {} : { sessionId }), intentId })
-    tracker.settle(classifyGuiOrderResult(result))
-    return result
+    const outcome = tracker.settle(key, intentId, classifyGuiOrderResult(result))
+    return outcome === 'unknown' ? { ...result, uncertain: true } : result
   } catch (error) {
     // 抛错 = 结果未知：保留未决意图，用户重试仍是同一笔。
-    tracker.settle('unknown')
+    tracker.settle(key, intentId, 'unknown')
     throw error
   }
 }
@@ -179,13 +216,14 @@ export interface GuiCancelSubmission {
  */
 export async function submitGuiCancel(submission: GuiCancelSubmission): Promise<boolean> {
   const { market, orderId, symbol, sessionId, tracker, cancel } = submission
-  const intentId = tracker.begin(guiCancelActionKey(market, orderId))
+  const key = guiCancelActionKey(market, orderId)
+  const intentId = tracker.begin(key)
   try {
     const canceled = await cancel(market, orderId, symbol, { ...(sessionId === undefined ? {} : { sessionId }), intentId })
-    tracker.settle(canceled ? 'success' : 'unknown')
+    tracker.settle(key, intentId, canceled ? 'success' : 'unknown')
     return canceled
   } catch (error) {
-    tracker.settle('unknown')
+    tracker.settle(key, intentId, 'unknown')
     throw error
   }
 }

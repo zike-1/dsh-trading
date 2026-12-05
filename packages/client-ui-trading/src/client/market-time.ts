@@ -49,6 +49,13 @@ export function marketLocalDay(tz: string, openTime: number): string {
   return dayFmt(tz).format(openTime)
 }
 
+/** Can establish consecutive sessions without assuming that an intervening weekday was a holiday. */
+export function adjacentWeekday(previous: string, next: string): boolean {
+  const date = new Date(previous + 'T00:00:00Z')
+  date.setUTCDate(date.getUTCDate() + (date.getUTCDay() === 5 ? 3 : 1))
+  return date.toISOString().slice(0, 10) === next
+}
+
 /** 市场本地时刻的分钟数（0..1439）；跨日同分钟对齐键。 */
 export function marketLocalMinute(tz: string, openTime: number): number {
   const parts = clockFmt(tz).formatToParts(openTime)

@@ -7,15 +7,16 @@
  */
 import { useEffect, useRef } from 'react'
 
-export function usePoll(poll: (() => Promise<void> | void) | null | undefined, intervalMs: number | null, deps: readonly unknown[]): void {
+export function usePoll(poll: ((signal: AbortSignal) => Promise<void> | void) | null | undefined, intervalMs: number | null, deps: readonly unknown[]): void {
   const pollRef = useRef(poll)
   pollRef.current = poll
 
   useEffect(() => {
+    const controller = new AbortController()
     let timer: ReturnType<typeof setInterval> | undefined
     const tick = (): void => {
       if (document.visibilityState === 'visible' && typeof pollRef.current === 'function') {
-        void pollRef.current()
+        void pollRef.current(controller.signal)
       }
     }
     tick()
@@ -25,6 +26,7 @@ export function usePoll(poll: (() => Promise<void> | void) | null | undefined, i
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      controller.abort()
       if (timer !== undefined) clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }

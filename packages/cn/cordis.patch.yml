@@ -20,7 +20,7 @@
 
     # host 面数据行（2026-08-30 GUI 行情桥配套）：提供 tradingCnMarketData 注册表。
     - id: dsh-trading-cn-dataplane
-      name: '@dshtrading/connector-tencent/dataplane'
+      name: '@dshtrading/connector-tencent/registered-dataplane'
       config:
         market: cn
 

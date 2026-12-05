@@ -18,9 +18,9 @@
     - id: dsh-trading-hk-installer
       name: '@dshtrading/hk'
 
-    # host 面数据行（2026-08-30 GUI 行情桥配套）：只 provide tradingHkMarketData。
+    # host 面数据行：向行情注册表注册香港市场的腾讯服务。
     - id: dsh-trading-hk-dataplane-tencent
-      name: '@dshtrading/connector-tencent/dataplane'
+      name: '@dshtrading/connector-tencent/registered-dataplane'
       config:
         market: hk
     - id: dsh-trading-hk-dataplane-futu

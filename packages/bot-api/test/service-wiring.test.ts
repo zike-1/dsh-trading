@@ -7,15 +7,18 @@
  * createBridgeHost({ knowledgeStore })，绕过了 apply() 的服务解析层，单测全绿但
  * 真实接线断裂。本文件走真实 cordis Context + apply() 全链路封住这一层。
  */
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { Context as CordisContext } from '@deepseek-ai/cordis'
+import { mkdtemp, rm } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../src/index.ts'
 import { KnowledgeCardsService } from '@dshtrading/knowledge/plugin'
-import { CustomIndicatorsService } from '@dshtrading/indicators/plugin'
+import { ChartActivationsService, CustomIndicatorsService } from '@dshtrading/indicators/plugin'
 import { WatchlistStoreService } from '@dshtrading/watchlist/plugin'
 import { createMemoryKnowledgeCardStore } from '@dshtrading/knowledge'
-import { createMemoryCustomIndicatorStore } from '@dshtrading/indicators'
+import { createMemoryChartActivationStore, createMemoryCustomIndicatorStore } from '@dshtrading/indicators'
 import { createMemorySelectionStore, createMemoryWatchlistGroupsStore, createMemoryWatchlistStore } from '@dshtrading/watchlist'
 
 interface Route {
@@ -31,6 +34,8 @@ interface Route {
 async function makeCtx(services?: (ctx: CordisContext) => void) {
   const registered: Route[] = []
   const ctx = new CordisContext()
+  onTestFinished(() => ctx.fiber.dispose())
+  new ChartActivationsService(ctx, createMemoryChartActivationStore())
   services?.(ctx)
   ctx.provide('webServer', {
     register: (route: Route) => { registered.push(route) },
@@ -60,6 +65,37 @@ async function dispatch(registered: Route[], method: string, sub: string, body?:
 }
 
 describe('apply() 服务→桥接线（Service 实例解包）', () => {
+  beforeAll(async () => {
+    // home-guard-allow: 测试宿主使用临时业务目录与选股文件，结束后恢复环境。
+    const dir = await mkdtemp(join(tmpdir(), 'dshtrading-wiring-'))
+    const previousHome = process.env.DSH_HOME
+    const previousPicks = process.env.DSH_REPORT_PICKS_FILE
+    process.env.DSH_HOME = dir
+    process.env.DSH_REPORT_PICKS_FILE = join(dir, 'report-picks.json')
+    return async () => {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      if (previousPicks === undefined) delete process.env.DSH_REPORT_PICKS_FILE
+      else process.env.DSH_REPORT_PICKS_FILE = previousPicks
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    }
+  })
+
+  it('用户指定桥挂载后注册的行情源仍能取得报价', async () => {
+    // Given: HTTP bridge starts before the market registry.
+    const { ctx, registered } = await makeCtx()
+    const service = { getTicker: async (symbol: string) => ({ symbol, price: 42, timestamp: 1 }) }
+    const entry = { market: 'cn', provider: 'tencent', service }
+    ctx.provide('tradingMarketDataRegistry', { active: () => entry, list: () => [entry] })
+
+    // When: requesting the selected source through the mounted route.
+    const res = await dispatch(registered, 'GET', '/tickers?market=cn&symbols=600036.SH&provider=tencent')
+
+    // Then: the bridge resolves the registry that is now available.
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ tickers: { '600036.SH': { ok: true, ticker: { symbol: '600036.SH', price: 42, timestamp: 1 } } } })
+  })
+
   it('knowledge 服务以 Service 实例 provide → GET /knowledge/cards 返回卡片而非 store.list 崩溃', async () => {
     const store = createMemoryKnowledgeCardStore()
     await store.save({
@@ -130,11 +166,13 @@ describe('apply() 服务→桥接线（Service 实例解包）', () => {
     expect((await groups.list()).map(group => group.name).sort()).toEqual(['桥建组', '注入组'])
   })
 
-  it('服务缺席（老部署）→ 回退自建 file store，端点仍可用', async () => {
+  it('用户在缺少知识库服务的旧部署中也能读取卡片列表', async () => {
+    // Given 测试工作区没有注册知识库服务。
     const { registered } = await makeCtx()
+    // When 用户读取知识卡片。
     const res = await dispatch(registered, 'GET', '/knowledge/cards')
+    // Then 临时目录中的后备存储返回卡片列表。
     expect(res.status).toBe(200)
-    // 回退 file store 指向真实 ~/.dsh/knowledge/cards.json，不断言条数只验信封。
     expect(res.body).toMatchObject({ ok: true })
     expect(Array.isArray(res.body.cards)).toBe(true)
   })

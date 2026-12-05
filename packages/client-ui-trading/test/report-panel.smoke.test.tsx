@@ -14,12 +14,17 @@ const net = vi.hoisted(() => ({
   dayArgs: [] as string[],
   forward: null as unknown,
   selections: [] as unknown[],
+  generationCalls: [] as boolean[],
 }))
 
 vi.mock('../src/client/api.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/client/api.ts')>()
   return {
     ...actual,
+    reportGeneration: async (start: boolean) => {
+      net.generationCalls.push(start)
+      return start ? { state: 'generated', date: '2026-11-19', published: true, reason: '' } : { state: 'idle' }
+    },
     fetchReportDays: async () => net.days as never,
     fetchReportDay: async (date: string) => { net.dayArgs.push(date); return net.day as never },
     fetchForwardTest: async () => net.forward as never,
@@ -39,13 +44,14 @@ const report = {
   holdings: [{ code: '600795', name: '国电电力', brick: '第1块红砖', add_verdict: '可加仓' }, { code: '600900', name: '长江电力', error: 'K线不足', close: 0, sells: [] }],
   picks: [{ code: '000530', name: '冰山冷热', reasons: ['金砖共振小4选出', '回调1块绿砖后翻红'] }],
   dropped: [{ code: '603009', name: '北特科技', reason: '近5日S2' }],
-  dividend: { total: 50, b1: [] },
+  dividend: { total: 50, white_above_yellow: true, b1: [] },
   follow_up: { summary: { 5: { count: 3, avg: 1.5, win_rate: 66.7, avg_excess: 0.8 } } },
   rules: { exclude: '近5日 S1/S2/S3' },
 }
 
 describe('ReportPanel', () => {
   beforeEach(() => {
+    net.generationCalls = []
     net.days = null
     net.day = null
     net.dayArgs = []
@@ -54,10 +60,26 @@ describe('ReportPanel', () => {
   })
   afterEach(() => cleanup())
 
-  it('打开最新一天；留下的写理由，点股票切图', async () => {
+  it('用户点击重新生成后看到当天发布结果并重新读取报告', async () => {
+    // Given 当日已有一份归档。
+    net.days = { available: true, days: ['2026-11-19'] }
+    render(<ReportPanel t={t} onClose={() => {}} />)
+    await waitFor(() => expect(net.dayArgs).toEqual(['2026-11-19']))
+    // When 用户从日报页签补跑。
+    fireEvent.click(screen.getByRole('button', { name: 'report.regenerate' }))
+    // Then 只发起一次生成，同一天的正文也重新读取。
+    await waitFor(() => expect(net.dayArgs).toHaveLength(2))
+    expect(screen.getByRole('status').textContent).toContain('report.regenerated')
+    expect(net.generationCalls).toEqual([false, true])
+  })
+
+  it('用户打开最新日报即可看市场状态和入选理由，点股票切图', async () => {
+    // Given 两份归档，最新一份包含空头状态与入选原因。
     net.days = { available: true, days: ['2026-11-04', '2026-11-03'] }
     net.day = { available: true, date: '2026-11-04', report }
+    // When 用户打开面板。
     render(<ReportPanel t={t} onClose={() => {}} />)
+    // Then 摘要保留当日市场状态，省略次日门槛与重复说明。
     await waitFor(() => { expect(screen.queryByText('冰山冷热')).not.toBeNull() })
     expect(net.dayArgs).toEqual(['2026-11-04'])
     expect(screen.queryByText('金砖共振小4选出')).not.toBeNull()
@@ -66,6 +88,10 @@ describe('ReportPanel', () => {
     expect(screen.queryByText(/report\.analyzeFailed .*K线不足/)).not.toBeNull()
     expect(screen.queryByText('report.stateBear')).not.toBeNull()
     expect(screen.queryByText(/report\.amvMeta .*"days":7/)).not.toBeNull()
+    expect(screen.queryByText('report.toBull')).toBeNull()
+    expect(screen.queryByText('report.amvLead')).toBeNull()
+    expect(screen.getByText('report.dividendTrendLead')).toBeTruthy()
+    expect(screen.getByText('report.dividendTrendEmpty')).toBeTruthy()
     fireEvent.click(screen.getByText('冰山冷热'))
     expect(net.selections).toEqual([{ market: 'cn', symbol: '000530.SZ', name: '冰山冷热' }])
   })

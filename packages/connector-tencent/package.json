@@ -11,6 +11,10 @@
       "default": "./lib/index.js"
     },
     "./package.json": "./package.json",
+    "./registered-dataplane": {
+      "types": "./lib/registered-dataplane.d.ts",
+      "default": "./lib/registered-dataplane.js"
+    },
     "./dataplane": {
       "types": "./lib/dataplane.d.ts",
       "default": "./lib/dataplane.js"

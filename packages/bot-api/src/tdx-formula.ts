@@ -72,8 +72,18 @@ export interface ZtReviewItemWire {
 }
 
 export type ZtReviewWire =
-  | { ok: true; available: true; items: ZtReviewItemWire[]; amv: Record<string, unknown> | null; overlayDate: string }
+  | { ok: true; available: true; items: ZtReviewItemWire[]; amv: Record<string, unknown> | null; overlayDate: string; dailyBar?: ZtDailyBar }
   | { ok: true; available: false; reason: string }
+
+export interface ZtDailyBar {
+  date: string
+  state: 'forming' | 'closed'
+}
+
+export interface ZtChartSnapshot {
+  symbol: string
+  bars: { date: string; open: number; high: number; low: number; close: number; volume: number }[]
+}
 
 export interface ZtReviewRequest {
   codes: readonly string[]
@@ -81,9 +91,12 @@ export interface ZtReviewRequest {
   source?: string
   /** 选股日 YYYYMMDD：本地数据早于它的标「待复核」（盘中通达信用当天实时数据选，本地日线还在昨天）。 */
   date?: string
+  /** 港股图表诊断的完整日线序列，经 UTF-8 stdin 传入技能。 */
+  chartSnapshot?: ZtChartSnapshot
 }
 
 export interface TdxFormulaRunnerLike {
+  regenerateReport?(dir: string): Promise<ReportGenerationResult>
   listFormulas(): Promise<TdxFormulasWire>
   select(request: TdxSelectRequest): Promise<TdxSelectWire>
   /** 按每日报告的规则复核几只股票（选股页签的过滤、Z哥诊断卡）；只读。 */
@@ -92,18 +105,30 @@ export interface TdxFormulaRunnerLike {
   forwardTest(reportDir?: string): Promise<ZtForwardTestWire>
 }
 
+export type ReportGenerationResult =
+  | { state: 'generated'; date: string; published: boolean; reason: string }
+  | { state: 'skipped'; reason: string }
+export type ReportGenerationState = ReportGenerationResult | { state: 'idle' | 'running' | 'failed' }
+
 /** 前向检验结果原样透传（字段见技能 modules/forward_test.py）。 */
 export type ZtForwardTestWire =
   | { ok: true; available: true; result: Record<string, unknown> }
   | { ok: true; available: false; reason: string }
 
-export type ExecLike = (file: string, args: readonly string[], options: { cwd: string; timeout: number; env: NodeJS.ProcessEnv }) => Promise<string>
+export type ExecLike = (file: string, args: readonly string[], options: { cwd: string; timeout: number; env: NodeJS.ProcessEnv }, stdin?: string) => Promise<string>
 
-const execPromise: ExecLike = (file, args, options) => new Promise((resolve, reject) => {
-  execFile(file, [...args], { ...options, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+const execPromise: ExecLike = (file, args, options, stdin) => new Promise((resolve, reject) => {
+  const child = execFile(file, [...args], { ...options, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
     if (error) reject(error)
     else resolve(stdout)
   })
+  if (stdin !== undefined) {
+    child.stdin!.on('error', (error: NodeJS.ErrnoException) => {
+      // 进程提前退出（例如旧技能不支持开关）时，由 execFile 的回调报告进程错误。
+      if (error.code !== 'EPIPE') reject(error)
+    })
+    child.stdin!.end(stdin, 'utf8')
+  }
 })
 
 /** 命令行输出里最后一行 JSON（tqcenter 的提示已在技能侧改到 stderr，这里再兜一层）。 */
@@ -146,6 +171,13 @@ export function reviewArgs(request: ZtReviewRequest): string[] {
     if (!/^\d{8}$/.test(date)) throw new Error(`invalid date: ${JSON.stringify(request.date)}`)
     args.push('--date', date)
   }
+  if (request.chartSnapshot !== undefined) {
+    if (codes.length !== 1 || !/^\d{5}\.HK$/.test(codes[0]!) || codes[0] !== request.chartSnapshot.symbol) {
+      throw new Error('invalid codes: chart diagnosis requires one matching Hong Kong stock')
+    }
+    if (source !== '' || date !== '') throw new Error('invalid source or date: chart diagnosis is a current view')
+    args.push('--bars-stdin')
+  }
   return args
 }
 
@@ -160,30 +192,44 @@ export function createZtTdxRunner(options: {
   const exec = options.exec ?? execPromise
   const timeout = options.timeoutMs ?? 180_000
   let queue: Promise<unknown> = Promise.resolve()
-  const run = (args: readonly string[]): Promise<Record<string, unknown>> => {
+  const run = (args: readonly string[], stdin?: string): Promise<Record<string, unknown>> => {
     const next = queue.then(async () => lastJsonLine(await exec(python, ['-m', 'modules.cli', ...args], {
       cwd: options.skillDir,
       timeout,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
-    })))
+    }, stdin)))
     queue = next.catch(() => undefined)
     return next
   }
   const unavailable = (payload: Record<string, unknown>): { ok: true; available: false; reason: string } =>
     ({ ok: true, available: false, reason: typeof payload.error === 'string' ? payload.error : 'unknown error' })
   /** 技能 / Python 不在（ENOENT）或超时：同样按「不可用 + 原因」回给面板，不抛裸错误。 */
-  const runSafe = async (args: readonly string[]): Promise<Record<string, unknown>> => {
+  const runSafe = async (args: readonly string[], stdin?: string): Promise<Record<string, unknown>> => {
     try {
-      return await run(args)
+      return await run(args, stdin)
     } catch (error) {
       const code = (error as { code?: unknown }).code
       if (code === 'ENOENT') return { ok: false, error: `zettaranc skill python not found: ${python}` }
       if ((error as { killed?: unknown }).killed === true) return { ok: false, error: `zettaranc command timed out after ${timeout} ms` }
+      if (stdin !== undefined) return { ok: false, error: 'zettaranc could not read the chart daily bars' }
       throw error
     }
   }
 
   return {
+    async regenerateReport(dir) {
+      const output = await exec(python, ['-m', 'modules.cli', 'report', '--regenerate-today', '--out', dir], {
+        cwd: options.skillDir, timeout: 30 * 60_000,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      })
+      const result = lastJsonLine(output)
+      const reason = typeof result.reason === 'string' ? result.reason : ''
+      if (result.state === 'skipped') return { state: 'skipped', reason }
+      if (result.state === 'generated' && typeof result.date === 'string' && typeof result.published === 'boolean') {
+        return { state: 'generated', date: result.date, published: result.published, reason }
+      }
+      throw new Error('Invalid report generation result')
+    },
     async listFormulas() {
       const payload = await runSafe(['tq-formulas'])
       if (payload.ok !== true) return unavailable(payload)
@@ -212,7 +258,7 @@ export function createZtTdxRunner(options: {
       }
     },
     async review(request) {
-      const payload = await runSafe(reviewArgs(request))
+      const payload = await runSafe(reviewArgs(request), JSON.stringify(request.chartSnapshot))
       if (payload.ok !== true) return unavailable(payload)
       const items = Array.isArray(payload.items) ? payload.items as Array<Record<string, unknown>> : []
       const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)

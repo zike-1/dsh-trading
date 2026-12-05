@@ -106,6 +106,75 @@ const HISTORY: DerivativesHistory = {
 }
 
 describe('QuoteStage 渲染冒烟（TDZ 网）', () => {
+  it('用户在港股日线切换股票，诊断只收到本股票主图的日线和香港交易日', async () => {
+    // Given 两只股票采用不同价格，日线时间戳为香港零点。
+    const requests: { codes: string[]; diagnosis?: boolean; chartDate?: string; chartSnapshot?: { symbol: string; bars: { close: number; date: string }[] } }[] = []
+    const stamp = Date.parse('2026-11-20T00:00:00+08:00')
+    const original = globalThis.fetch
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname.endsWith('/zt/review')) {
+        requests.push(JSON.parse(String(options?.body)))
+        return Response.json({ ok: true, available: false, reason: 'test' })
+      }
+      if (url.pathname.endsWith('/klines')) {
+        const price = url.searchParams.get('symbol') === '00700.HK' ? 344 : 66.5
+        return Response.json({ provider: 'tencent', klines: [{ openTime: stamp, closeTime: stamp + 86_399_999,
+          open: price, high: price, low: price, close: price, volume: 1000 }] })
+      }
+      return Response.json({ tickers: {}, markets: [] })
+    }
+    try {
+      // When 在腾讯上打开卡片，再保持卡片打开切到美团。
+      const stage = render(<QuoteStage {...quoteStageProps('hk', { symbol: '00700.HK' })} />)
+      fireEvent.click(stage.getByRole('button', { name: 'zt.diagnose' }))
+      await waitFor(() => { expect(requests.some(r => r.chartSnapshot?.symbol === '00700.HK')).toBe(true) })
+      stage.rerender(<QuoteStage {...quoteStageProps('hk', { symbol: '03690.HK' })} />)
+      await waitFor(() => { expect(requests.some(r => r.chartSnapshot?.symbol === '03690.HK')).toBe(true) })
+      // Then 每个快照均来自对应股票，并按交易日 11/20 送入盘中诊断入口。
+      for (const req of requests.filter(r => r.chartSnapshot)) {
+        expect(req.diagnosis).toBe(true)
+        expect(req.codes).toEqual([req.chartSnapshot!.symbol])
+        expect(req.chartDate).toBe('2026-11-20')
+        expect(req.chartSnapshot!.bars[0]).toMatchObject({ date: req.chartDate, close: req.codes[0] === '00700.HK' ? 344 : 66.5 })
+      }
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it('用户切股后才收到旧报价 → 新股票的名称和报价仍来自新请求', async () => {
+    // Given 第一只股票的请求在途中，第二只股票的行情先返回。
+    const original = globalThis.fetch
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input), 'http://localhost')
+      const symbol = url.searchParams.get('symbols')
+      if (!url.pathname.endsWith('/tickers') || (symbol !== 'FIRST' && symbol !== 'SECOND')) {
+        return new Response(JSON.stringify({ tickers: {}, klines: [], markets: [] }))
+      }
+      if (symbol === 'FIRST') await held
+      return new Response(JSON.stringify({ tickers: { [symbol]: {
+        ok: true, ticker: { symbol, name: symbol + ' quotation', price: symbol === 'FIRST' ? 99 : 21, timestamp: 1 },
+      } } }))
+    }
+    try {
+      const view = render(<QuoteStage {...quoteStageProps('us', { symbol: 'FIRST' })} />)
+      // When 同一组件切股，旧请求随后落地。
+      view.rerender(<QuoteStage {...quoteStageProps('us', { symbol: 'SECOND' })} />)
+      await act(async () => {})
+      expect(view.container.textContent).toContain('SECOND quotation')
+      await act(async () => { release(); await held })
+
+      // Then 旧快照不能覆盖新股票表头。
+      expect(view.container.textContent).toContain('SECOND quotation')
+      expect(view.container.textContent).not.toContain('FIRST quotation')
+    } finally {
+      release()
+      globalThis.fetch = original
+    }
+  })
   it('crypto 标的：渲染不抛错，衍生品页签存在且可切换', () => {
     const { container, getByText, queryByText } = render(<QuoteStage {...quoteStageProps('crypto')} />)
     // 报价头与页签行渲染（t 直出 key）
@@ -434,7 +503,8 @@ describe('QuoteStage 五日级别的能力跨源接线', () => {
         if (options.holdCrossSourceTicker !== undefined && url.includes(`symbols=${SYMBOL}`) && url.includes('provider=')) {
           await options.holdCrossSourceTicker
         }
-        return jsonResponse({ tickers: { [SYMBOL]: { ok: true, ticker: { symbol: SYMBOL, price: TICKER_PRICE, prevClose: 10, changePercent: 1, timestamp: 1 } } } })
+        const price = url.includes('provider=eastmoney') ? TICKER_PRICE : LAST_BAR_CLOSE
+        return jsonResponse({ tickers: { [SYMBOL]: { ok: true, ticker: { symbol: SYMBOL, price, prevClose: 10, changePercent: 1, timestamp: Date.UTC(2026, 8, 9, 2, 1, 30) } } } })
       }
       return new Response('{}', { status: 500 })
     }) as typeof fetch

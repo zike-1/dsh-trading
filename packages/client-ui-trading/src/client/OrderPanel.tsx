@@ -8,10 +8,31 @@ import type { ColorMode } from './color-mode.ts'
 import type { MarketLocaleKey } from './contract.ts'
 import type { GuiOrderInput, GuiOrderResult } from './api.ts'
 import { guiOrderFailureText } from './gui-approval.ts'
-import type { MarketId } from './types.ts'
+import type { AccountBalance, MarketId } from './types.ts'
 import css from './order-panel.module.css'
 
 export type OrderPanelTranslate = (key: MarketLocaleKey) => string
+
+/** 快捷买入只能使用标的计价币的可用资金。无法确定币种或查不到余额时留空。 */
+export function orderQuoteCash(market: MarketId, symbol: string, balances: readonly AccountBalance[] | null): number | undefined {
+  if (!symbol || !balances) return undefined
+  let currency: string | undefined
+  if (market === 'crypto') {
+    const pair = symbol.toUpperCase().replace(/-SWAP$/, '')
+    const separated = /^[A-Z0-9]+[-/]([A-Z0-9]+)$/.exec(pair)
+    currency = separated?.[1] ?? ['USDT', 'USDC', 'BUSD', 'FDUSD', 'USD', 'BTC', 'ETH', 'EUR'].find(
+      quote => pair.length > quote.length && pair.endsWith(quote),
+    )
+  } else {
+    currency = { us: 'USD', hk: 'HKD', cn: 'CNY', futures: 'CNY', global: undefined }[market]
+  }
+  const free = balances.find(row => row.asset.toUpperCase() === currency)?.free
+  return free !== undefined && Number.isFinite(free) ? free : undefined
+}
+
+const receiptMessages = {
+  simulated: 'trade.orderSimulated', rejected: 'card.order.rejected', expired: 'trade.orderExpired', canceled: 'trade.orderCanceled',
+} as const
 
 export interface OrderPanelProps {
   t: OrderPanelTranslate
@@ -117,7 +138,11 @@ export function calculateOrderRatioQuantity({
   return String(Math.max(0, qty))
 }
 
-export function OrderPanel({
+export function OrderPanel(props: OrderPanelProps): React.JSX.Element {
+  return <OrderDraft key={JSON.stringify([props.market, props.symbol, props.tradeMode ?? 'live'])} {...props} />
+}
+
+function OrderDraft({
   t,
   symbol,
   market,
@@ -189,12 +214,14 @@ export function OrderPanel({
         } else {
           // 带稳定错误码的结果（如 TRADING_APPROVAL_DENIED）以码开头，不被笼统的
           // 「提交失败」吞掉；审批没成就明确是没成，绝不显示成成交/模拟回执。
-          setFeedback({ text: guiOrderFailureText(t('trade.submitFailed'), res), state: 'error' })
+          const text = res.uncertain ? t('trade.orderUnknown')
+            : res.receiptIssue ? t(receiptMessages[res.receiptIssue]) : guiOrderFailureText(t('trade.submitFailed'), res)
+          setFeedback({ text, state: 'error' })
         }
       })
       .catch((err) => {
         setFeedback({
-          text: `${t('trade.submitFailed')}: ${err instanceof Error ? err.message : String(err)}`,
+          text: tradeMode === 'live' ? t('trade.orderUnknown') : `${t('trade.submitFailed')}: ${err instanceof Error ? err.message : String(err)}`,
           state: 'error',
         })
       })
@@ -209,7 +236,7 @@ export function OrderPanel({
     const qtyStr = calculateOrderRatioQuantity({
       side,
       ratio,
-      availableCash: effectiveCash,
+      availableCash: effectiveCash ?? 0,
       currentPositionSize,
       referencePrice: refPrice,
       isSharesUnit: unit === t('trade.unit.shares'),
@@ -221,7 +248,7 @@ export function OrderPanel({
 
   const actionText = side === 'buy' ? t('trade.buy') : t('trade.sell')
 
-  const effectiveCash = availableCash ?? (tradeMode === 'paper' ? (paperCash ?? 100000) : 0)
+  const effectiveCash = availableCash ?? (tradeMode === 'paper' ? paperCash : undefined)
 
   return (
     <div className={css.root} data-dshtrading-order-panel="">
@@ -287,7 +314,7 @@ export function OrderPanel({
         </span>
         <span className={side === 'buy' ? css.availableValue : css.positionValue}>
           {side === 'buy'
-            ? effectiveCash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+            ? effectiveCash?.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) ?? '—'
             : `${currentPositionSize.toLocaleString('en-US')} ${unit}`}
         </span>
       </div>
@@ -387,10 +414,10 @@ export function OrderPanel({
 
       {/* 快捷仓位比例胶囊 */}
       <div className={css.ratioRow} role="group" aria-label="Quick quantity ratios">
-        <button type="button" className={css.ratioBtn} onClick={() => applyRatio(0.25)}>25%</button>
-        <button type="button" className={css.ratioBtn} onClick={() => applyRatio(0.5)}>50%</button>
-        <button type="button" className={css.ratioBtn} onClick={() => applyRatio(0.75)}>75%</button>
-        <button type="button" className={css.ratioBtn} onClick={() => applyRatio(1)}>100%</button>
+        {[0.25, 0.5, 0.75, 1].map(ratio => (
+          <button key={ratio} type="button" className={css.ratioBtn} disabled={side === 'buy' && effectiveCash === undefined}
+            onClick={() => applyRatio(ratio)}>{ratio * 100}%</button>
+        ))}
       </div>
 
       {estimatedAmount !== null && (

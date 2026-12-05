@@ -42,7 +42,7 @@ vi.mock('../src/client/api.ts', async (importOriginal) => {
       const price = net.mode === 'static' ? 100 : net.mode === 'changing' ? 100 + net.tickerCalls : (net.tickerCalls % 2 === 0 ? 98 : 101)
       const out: Record<string, { ok: true; ticker: Ticker }> = {}
       for (const symbol of symbols) {
-        out[symbol] = { ok: true, ticker: { symbol, name: 'Name ' + symbol, price, prevClose: 99, changePercent: 1.01, timestamp: net.tickerCalls } }
+        out[symbol] = { ok: true, ticker: { symbol, name: 'Name ' + symbol, price, prevClose: 99, changePercent: 1.01, timestamp: Date.UTC(2026, 8, 8, 19, 59) + net.tickerCalls } }
       }
       return out
     },

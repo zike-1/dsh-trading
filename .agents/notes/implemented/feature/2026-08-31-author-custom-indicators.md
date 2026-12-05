@@ -38,6 +38,10 @@ Status: implemented
 
 ---
 
+### 天眼 ZLX 独立副图
+
+`指标/zlx_tianyan.compute.js` 是工作台自定义指标 `zlx_tianyan` 的计算源码。激活范围为 A 股日线，直接读取前复权 OHLC 和以手计的成交量，满 60 根后输出校准 ZLX 实际值和独立零轴。EMA 从已载入历史初始化，因此与更长历史复算比对时需注明输入起点。
+
 ## 验证与验收
 
 1. **编译构建**：全量 19 个 package `pnpm -r build` 100% 通过。

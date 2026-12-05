@@ -7,7 +7,7 @@
  * 中栏 tab。同一时刻仅挂载活动视图（切换即卸载，图表态由 store/localStorage
  * 承接，后台视图零渲染开销）。
  */
-import { useState, useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { ComponentType } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { readJson, writeJson } from './store.ts'
@@ -19,6 +19,7 @@ import type { Observable, SelectionState } from './store.ts'
 import type { IndicatorMarketScope } from '@dshtrading/indicators'
 import type { MarketId } from './types.ts'
 import type { GuiApprovalContextProps } from './gui-approval.ts'
+import { replayChartFocus } from './replay-chart-focus.ts'
 import css from './stage.module.css'
 
 /** 插件视图的注册 definition 形状（quote 由 shell 内建，不走此面）。 */
@@ -75,8 +76,13 @@ export function MiddleStage({ t, useSelection, useChart, toggleIndicator, setInd
   // （readStageView 净化 localStorage 脏值）。
   useSyncExternalStore(stageViews.subscribe, stageViews.getVersion)
   const [view, setView] = useState<string>(readStageView)
+  const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
+  useEffect(() => {
+    if (replayFocus) setView('quote')
+  }, [replayFocus])
 
   const switchView = (next: string): void => {
+    if (next !== 'quote' && replayChartFocus.getSnapshot()) replayChartFocus.set(null)
     setView(next)
     writeStageView(next)
   }

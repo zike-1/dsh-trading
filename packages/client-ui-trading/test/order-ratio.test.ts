@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { calculateOrderRatioQuantity } from '../src/client/OrderPanel.js'
+import { calculateOrderRatioQuantity, orderQuoteCash } from '../src/client/OrderPanel.js'
+
+describe('标的计价币可用资金', () => {
+  it('user sizing a buy can use only its quote-currency balance', () => {
+    // Given: only HKD, BTC and USDC are available in the account.
+    const balances = [{ asset: 'HKD', free: 10000, locked: 0 }, { asset: 'USDC', free: 20, locked: 0 }, { asset: 'BTC', free: 0.1, locked: 0 }]
+    // When: the same snapshot is checked for different quote currencies.
+    const result = ['ETHBTC', 'BTCUSDC-SWAP', 'BTCUSDT'].map(symbol => orderQuoteCash('crypto', symbol, balances))
+    // Then: USD and USDT cannot borrow another currency's numeric amount.
+    expect(result).toEqual([0.1, 20, undefined])
+    expect(orderQuoteCash('us', 'AAPL', balances)).toBeUndefined()
+    expect(orderQuoteCash('hk', '00700.HK', balances)).toBe(10000)
+  })
+})
 
 describe('calculateOrderRatioQuantity 仓位比例数量计算', () => {
   describe('A 股股票场景 (100股一手，整百取整)', () => {

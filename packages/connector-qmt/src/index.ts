@@ -24,12 +24,12 @@ import type {
   OrderRequest,
   Position,
   Ticker,
-  TradeFill,
   TradeService,
 } from '@dshtrading/api'
 import {
   INTERVAL_VOCABULARY,
   QmtRestClient,
+  toQmtCode,
   type QmtRestOptions,
   TradingServiceError,
 } from './rest.js'
@@ -110,16 +110,16 @@ export class QmtTradeService extends Service implements TradeService {
     serviceName: string = TRADING_CN_TRADE_KEY,
   ) {
     super(ctx, serviceName)
-    this.client = new QmtRestClient(options)
+    this.client = new QmtRestClient({ ...options, accountId: options.accountId ?? options.config.accountId })
     this.config = options.config
     this.intents = new OrderIntentLedger({
       provider: 'qmt',
       environment: options.config.env,
-      account: options.config.accountId ?? 'default',
+      account: this.client.accountId ?? 'default',
     })
   }
 
-  async getBalance(): Promise<AccountBalance> {
+  async getBalance() {
     return this.client.getBalance()
   }
 
@@ -185,33 +185,11 @@ export class QmtTradeService extends Service implements TradeService {
   }
 
   async getBalances(): Promise<AccountBalance[]> {
-    try {
-      const b = await this.client.getBalance()
-      return [b]
-    } catch {
-      return []
-    }
+    return this.client.getBalances()
   }
 
-  async listOpenOrders(_symbol?: string): Promise<Order[]> {
-    return []
-  }
-
-  async listTradeFills(_symbol?: string, _limit?: number): Promise<TradeFill[]> {
-    return []
-  }
-
-  async getOrder(symbol: string, id: string): Promise<Order> {
-    return {
-      id,
-      symbol,
-      side: 'buy',
-      type: 'limit',
-      status: 'new',
-      quantity: 0,
-      dryRun: false,
-      timestamp: Date.now(),
-    }
+  async getOrder(_symbol: string, _id: string): Promise<Order> {
+    throw new TradingServiceError('TRADING_NOT_IMPLEMENTED', 'QMT gateway order lookup is not configured')
   }
 }
 
@@ -314,7 +292,7 @@ export function apply(ctx: Context, config: Config): void {
           side: args.side as 'buy' | 'sell',
           type: args.type as 'market' | 'limit',
           quantity: args.quantity,
-          price: args.price,
+          ...(args.price === undefined ? {} : { price: args.price }),
           ...(typeof args.intentId === 'string' ? { intentId: args.intentId } : {}),
           dryRun: false,
         })

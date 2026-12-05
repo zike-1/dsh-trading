@@ -15,6 +15,12 @@
 // 配套 tsdown.config.ts 的 `external: ['@deepseek-ai/cordis']`：否则 dts 生成器把该外部类型解析成
 // ./node_modules/.pnpm/... 相对路径，锚点同样失效。改这里请一并跑消费方 tsc（router 是判据样本）。
 import type { Context as CordisContext } from '@deepseek-ai/cordis'
+export type {
+  DividendIndustry, DividendReplay, DividendReplayResult, DividendReplaySignal,
+  FormulaReplay, FormulaReplayCheck, FormulaReplayResult, FormulaReplaySignal, GoldObservation, ReplayFormula, ReplaySignal,
+  ReplayExecution, ReplayExecutionStatus, ReplayFill, ReplayHorizon, ReplaySimulation, ReplaySimulationTerms,
+} from './report-replay.ts'
+export { REPLAY_FORMULAS } from './report-replay.ts'
 /**
  * 宿主 cordis `Context` 的别名（本包 "declare module" 已在其上追加各市场服务键）。
  * 再导出一次是锚点留在 dts 产物里的机制，见上方注释。
@@ -79,6 +85,8 @@ export interface Kline {
   readonly low: number
   readonly close: number
   readonly volume: number
+  /** 成交额，行情源提供时使用标的计价货币。 */
+  readonly amount?: number
   readonly closeTime: number
 }
 
@@ -503,6 +511,8 @@ export interface Position {
   readonly side: PositionSide
   /** 仓位数量（正数；方向由 side 表达）。合约仓位是 **base 币数**（连接器已按合约乘数 ctVal 由张换算）。 */
   readonly size: number
+  /** 券商当前允许卖出的数量（例如 A 股 T+1、冻结份额）；未提供时缺席。 */
+  readonly availableSize?: number
   readonly entryPrice: number
   readonly markPrice?: number
   readonly unrealizedPnl?: number

@@ -1,7 +1,7 @@
 /**
  * ticker-bar 纯函数单测：日 K 的同日合并、末根不是当日时补「当日未完成」日 K、
  * 非交易日/开市前不补、美股盘前盘后不补（常规时段白名单）、crypto（无市场本地日）与
- * 分钟/五日/周线级别维持合并，快照量缺省、无效快照、不可变与引用稳定，以及 30s
+ * 分钟/五日/周线按快照所属周期合并，快照量缺省、无效快照、不可变与引用稳定，以及 30s
  * 全量重取落地时的当日 bar 复原（restoreFormingBar 的源门控与回落）。
  *
  * 时间锚点：2026-10 美股 ET=UTC-4（EDT）、A股 CST=UTC+8；2026-10-21 是周三，
@@ -29,13 +29,42 @@ function dailyBar(openTime: number, open: number, high: number, low: number, clo
   return { openTime, open, high, low, close, volume, closeTime: openTime + DAY_MS - 1 }
 }
 
-function snapshot(timestamp: number, price: number, volume?: number): Ticker {
-  return { symbol: '600519.SH', price, timestamp, ...(volume === undefined ? {} : { volume }) }
+function snapshot(timestamp: number, price: number, volume?: number): Ticker & Pick<Kline, 'open' | 'high' | 'low'> {
+  return { symbol: '600519.SH', open: price, high: price, low: price, price, timestamp, ...(volume === undefined ? {} : { volume }) }
 }
 
 const CN_DAILY: TickerBarContext = { market: 'cn', interval: '1d' }
 
 describe('ticker-bar：日 K 的 ticker 合并与当日未完成 bar 补位', () => {
+  it.each([
+    ['cn', 'tencent', 30000, 300],
+    ['hk', 'tencent', 30000, 30000],
+    ['cn', 'eastmoney', 300, 300],
+    ['cn', 'qmt', 30000, 100],
+  ] as const)('用户查看 %s 日线时 %s 报价价格持平 → 更新日内极值与可确认单位的累计量', (market, source, rawVolume, expectedVolume) => {
+    // Given 本日的收盘和最新价都是 10，快照报告了两次轮询之间的新高和新低。
+    const rows = [dailyBar(cnDay(21), 10, 10, 9.5, 10, 100)]
+    const quote = { ...snapshot(Date.UTC(2026, 9, 21, 2), 10, rawVolume), high: 11, low: 9.4 }
+    // When 同一快照通过五秒合并与整页日线重取两个入口。
+    const incremental = withTickerBar(rows, quote, { market, interval: '1d', source })
+    const refreshed = restoreFormingBar(rows, rows, { source, ticker: quote }, source, { market, interval: '1d' })
+    // Then 两个入口的当日 K 都保留开盘，成交量以各自日线口径计。
+    expect(incremental[0]).toMatchObject({ open: 10, high: 11, low: 9.4, close: 10, volume: expectedVolume })
+    expect(refreshed).toEqual(incremental)
+  })
+
+  it('用户在美股盘后或 A 股分钟图看快照 → 延长时段与全日累计量各自隔离', () => {
+    // Given 美股已形成今日常规日线，A 股有独立的五分钟 K 线。
+    const day = [dailyBar(usSession(21), 190, 195, 189, 194, 5000)]
+    const start = Date.UTC(2026, 9, 21, 2)
+    const minute = [{ ...dailyBar(start, 10, 10, 9, 10, 12), closeTime: start + 299999 }]
+    // When 盘后股价到 210，分钟区间收到一个全天累计量快照。
+    const after = withTickerBar(day, snapshot(Date.UTC(2026, 9, 21, 20, 30), 210, 10000), { market: 'us', interval: '1d' })
+    const during = withTickerBar(minute, { ...snapshot(start + 3000, 10.5, 300000), high: 12, low: 7 }, {market: 'cn', interval: '5m'})
+    // Then 盘后不改常规美股棒，分钟棒仅吸收此拍成交价。
+    expect(after).toBe(day)
+    expect(during[0]).toMatchObject({ close: 10.5, high: 10.5, low: 9, volume: 12 })
+  })
   it('用户看日 K 时末根已落在快照当日本地日 → 只把快照价并进末根，开盘与成交量原样', () => {
     // Given cn 日 K 覆盖 10-19、10-20，快照在 10-20 10:00 CST（盘中）
     const prev = [
@@ -162,43 +191,40 @@ describe('ticker-bar：日 K 的 ticker 合并与当日未完成 bar 补位', ()
     })
   })
 
-  it('用户看加密日 K → 没有市场本地日，维持合并最后一根，不造日级 bar', () => {
-    // Given crypto 一根 10-20 的日 K，快照时间已跨到 10-21
-    const prev = [dailyBar(Date.UTC(2026, 9, 20), 100, 101, 99, 100.5, 4000)]
+  it.each([
+    ['crypto', '1d', DAY_MS],
+    ['cn', '5m', 300_000],
+    ['cn', '5d', 60_000],
+  ] as const)('用户看 %s 的 %s → 快照只能写入所属的周期', (market, interval, duration) => {
+    // Given 末根有确定的起止时间。
+    const start = Date.UTC(2026, 9, 20, 2)
+    const end = start + duration - 1
+    const bars = [{ ...dailyBar(start, 10, 11, 9, 10, 200), closeTime: end }]
 
-    // When 用 105 的快照推进
-    const result = withTickerBar(prev, snapshot(Date.UTC(2026, 9, 21, 5), 105), { market: 'crypto', interval: '1d' })
+    // When 依次检查周期内、周期前和周期后的快照。
+    const update = (at: number) => withTickerBar(bars, snapshot(at, 12), { market, interval })
 
-    // Then 仍是同一根被推进（收盘与高点 105），根数不变
-    expect(result).toHaveLength(1)
-    expect(result[0]).toEqual({
-      openTime: Date.UTC(2026, 9, 20), open: 100, high: 105, low: 99, close: 105, volume: 4000, closeTime: Date.UTC(2026, 9, 20) + DAY_MS - 1,
-    })
+    // Then 可更新本周期收盘，过期或提前到达的报价保持原序列。
+    expect(update(end)[0]?.close).toBe(12)
+    expect(update(start - 1)).toBe(bars)
+    expect(update(end + 1)).toBe(bars)
   })
 
-  it('用户看分钟级别 → 只推进末根，绝不追加日级 bar', () => {
-    // Given cn 5m 序列末根是 10-20 10:00 CST，快照时间已跨到 10-21（跨日不是补 bar 的理由）
-    const prev = [{ openTime: Date.UTC(2026, 9, 20, 2), open: 10.0, high: 10.2, low: 9.9, close: 10.1, volume: 30, closeTime: Date.UTC(2026, 9, 20, 2) + 299_999 }]
+  it('用户在盘中查看本地日线 → 只用相邻交易日的真实开高低补线', () => {
+    // Given 本地日线截止周五，周一与周三各有一条含盘中极值的同源报价。
+    const friday = [dailyBar(Date.UTC(2026, 10, 13), 10, 11, 9.5, 10, 200)]
+    const quote = { ...snapshot(Date.UTC(2026, 10, 16, 5, 30), 12), open: 11.6, high: 12.5, low: 11.4 }
 
-    // When 用 12.5 的快照推进
-    const result = withTickerBar(prev, snapshot(Date.UTC(2026, 9, 21, 2), 12.5), { market: 'cn', interval: '5m' })
+    // When 计算周一、跨过两个工作日、或缺少真实开盘价的结果。
+    const monday = withTickerBar(friday, quote, CN_DAILY)
+    const gap = withTickerBar(friday, { ...quote, timestamp: Date.UTC(2026, 10, 18, 5, 30) }, CN_DAILY)
+    const missing = withTickerBar(friday, { symbol: quote.symbol, price: 12, timestamp: quote.timestamp }, CN_DAILY)
 
-    // Then 末根被推进但开盘时刻不变，根数仍然是 1
-    expect(result).toHaveLength(1)
-    expect(result[0]?.openTime).toBe(Date.UTC(2026, 9, 20, 2))
-    expect(result[0]?.close).toBe(12.5)
-  })
-
-  it('用户看五日级别 → 只推进末根，绝不追加日级 bar', () => {
-    // Given cn 五日级别（'5d'）序列末根是 10-20 10:00 CST，快照时间跨到 10-21
-    const prev = [{ openTime: Date.UTC(2026, 9, 20, 2), open: 10.0, high: 10.2, low: 9.9, close: 10.1, volume: 30, closeTime: Date.UTC(2026, 9, 20, 2) + 59_999 }]
-
-    // When 用 12.5 的快照推进
-    const result = withTickerBar(prev, snapshot(Date.UTC(2026, 9, 21, 2), 12.5), { market: 'cn', interval: '5d' })
-
-    // Then 根数不变，收盘被推进到 12.5
-    expect(result).toHaveLength(1)
-    expect(result[0]?.close).toBe(12.5)
+    // Then 只补已确认的一根，保留真实振幅。
+    expect(monday).toHaveLength(2)
+    expect(monday[1]).toMatchObject({ open: 11.6, high: 12.5, low: 11.4, close: 12 })
+    expect(gap).toBe(friday)
+    expect(missing).toBe(friday)
   })
 
   it('用户看周线 → 只推进末根，不把按日定义的 bar 塞进跨周序列', () => {
@@ -307,6 +333,20 @@ describe('ticker-bar：日 K 的 ticker 合并与当日未完成 bar 补位', ()
 })
 
 describe('ticker-bar：全量重取落地时的当日 bar 复原', () => {
+  it('用户在港股收市后等待正式日线 → 重取保留上一拍已确认的本日 K', () => {
+    // Given 上游仍只到昨日，本日收市竞价时已有一根快照日 K。
+    const rows = [dailyBar(cnDay(20), 11, 12, 10, 11, 1000)]
+    const context = { market: 'hk', interval: '1d' } as const
+    const quote = { ...snapshot(Date.UTC(2026, 9, 21, 8, 5), 11.2, 400), open: 11, high: 11.8, low: 10.5 }
+    const prev = restoreFormingBar(rows, rows, { source: 'tencent', ticker: quote }, 'tencent', context)
+    // When 收市后，重取只返回昨日棒和同源的本日最终报价。
+    const last = { source: 'tencent', ticker: { ...quote, price: 11.4, volume: 500, timestamp: Date.UTC(2026, 9, 21, 8, 10) } }
+    const result = restoreFormingBar(rows, prev, last, 'tencent', context)
+    // Then 有确认过的本日棒才保留，初次加载时不会凭闭市快照补棒。
+    expect(result).toHaveLength(2)
+    expect(result[1]).toMatchObject({ open: 11, high: 11.8, low: 10.5, close: 11.4, volume: 500 })
+    expect(restoreFormingBar(rows, rows, last, 'tencent', context)).toBe(rows)
+  })
   it('用户看日 K 时上游缺当日那根 → 源一致就用最近快照把当日 bar 复原', () => {
     // Given resync 落地的是只到 10-20 的日 K，上一拍序列也只有昨日真 bar，快照来自同一个源 tencent
     const rows = [dailyBar(cnDay(20), 10.0, 10.2, 9.9, 10.1, 1200)]

@@ -393,6 +393,15 @@ function aggregateDegradedHint(reasons: TradeRowsReason[], t: HoldingsPanelTrans
   return t(allNoService ? 'trade.noTradeService' : 'trade.credentialHint')
 }
 
+/** 展示参与查询却没有可用委托或成交数据的市场，其他成功市场的记录仍可查看。 */
+function liveQueryHint(reasons: TradeRowsReason[], t: HoldingsPanelTranslate): string | undefined {
+  if (!reasons.length) return undefined
+  if (reasons.every(r => r === 'no-trade-service')) return t('trade.noTradeService')
+  const unavailable = HOLDINGS_MARKETS.filter((_, i) => reasons[i] !== 'ok' && reasons[i] !== 'no-trade-service')
+  if (!unavailable.length) return undefined
+  return t('trade.queryUnavailableMarkets', { markets: unavailable.map(m => t(MARKET_LABEL_KEY[m])).join(' / ') })
+}
+
 export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<PanelTab>('positions')
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all')
@@ -487,6 +496,7 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
   const [liveOrders, setLiveOrders] = useState<MarketTaggedRow<Order>[] | null>(null)
   const [ordersReasons, setOrdersReasons] = useState<TradeRowsReason[]>([])
   const [liveFills, setLiveFills] = useState<MarketTaggedRow<TradeFill>[] | null>(null)
+  const [fillsReasons, setFillsReasons] = useState<TradeRowsReason[]>([])
   const [liveBalances, setLiveBalances] = useState<MarketTaggedRow<AccountBalance>[] | null>(null)
   const [balancesReasons, setBalancesReasons] = useState<TradeRowsReason[]>([])
 
@@ -514,9 +524,10 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
     const tick = (): void => {
       void Promise.all(HOLDINGS_MARKETS.map(async (m) => {
         const r = await fetchTradeFills(m)
-        return { m, rows: r.rows }
+        return { m, rows: r.rows, reason: r.reason }
       })).then((per) => {
         if (cancelled) return
+        setFillsReasons(per.map(p => p.reason))
         setLiveFills(per.flatMap(p => (p.rows ?? []).map(row => ({ market: p.m, row }))))
       })
     }
@@ -576,6 +587,8 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
   const posCount = taggedPositions.length
   const orderCount = tradeMode === 'paper' ? paper.getOrders().length : (liveOrders?.length ?? 0)
   const fillCount = tradeMode === 'paper' ? paper.getFills().length : (liveFills?.length ?? 0)
+  const ordersHint = liveQueryHint(ordersReasons, t)
+  const fillsHint = liveQueryHint(fillsReasons, t)
 
   const toggleExpand = (key: string): void => {
     setExpandedKeys(prev => {
@@ -971,6 +984,7 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
           </>
         )}
 
+        {activeTab === 'orders' && tradeMode === 'live' && ordersHint && <EmptyHint text={ordersHint} />}
         {activeTab === 'orders' && (
           tradeMode === 'paper' ? (
             paper.getOrders().length === 0 ? (
@@ -1000,9 +1014,7 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
           ) : liveOrders === null ? (
             <div className={css.empty}>…</div>
           ) : liveOrders.length === 0 ? (
-            ordersReasons.every(r => r === 'no-trade-service') && ordersReasons.length > 0
-              ? <EmptyHint text={t('trade.noTradeService')} />
-              : <EmptyHint text={t('trade.empty')} />
+            ordersHint ? null : <EmptyHint text={t('trade.empty')} />
           ) : (
             liveOrders.map(({ market, row: order }, idx) => (
               <div key={market + '-' + order.id + '-' + idx} className={css.listRow}>
@@ -1028,6 +1040,7 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
           )
         )}
 
+        {activeTab === 'fills' && tradeMode === 'live' && fillsHint && <EmptyHint text={fillsHint} />}
         {activeTab === 'fills' && (
           tradeMode === 'paper' ? (
             paper.getFills().length === 0 ? (
@@ -1054,7 +1067,7 @@ export function HoldingsPanel({ t, onClose }: HoldingsPanelProps): React.JSX.Ele
           ) : liveFills === null ? (
             <div className={css.empty}>…</div>
           ) : liveFills.length === 0 ? (
-            <EmptyHint text={t('trade.empty')} />
+            fillsHint ? null : <EmptyHint text={t('trade.empty')} />
           ) : (
             liveFills.map(({ market, row: fill }, idx) => (
               <div key={market + '-' + fill.id + '-' + idx} className={css.listRow}>

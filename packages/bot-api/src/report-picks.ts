@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { readFile, rename, stat, writeFile } from 'node:fs/promises'
 import type { WatchlistsMap } from '@dshtrading/watchlist'
 
 /**
@@ -21,6 +21,7 @@ export interface ReportPicksFile {
 export interface ReportPicksState {
   /** 已同步过的文件修改时间（毫秒），相同就跳过。 */
   appliedMtimeMs?: number
+  appliedDate?: string
   /** 本模块物化出来的行（600795.SH 形式），只有这些才可能被删整行。 */
   addedRows: string[]
 }
@@ -48,11 +49,14 @@ export const REPORT_PICKS_POLL_MS = 60_000
 export function parseReportPicks(text: string): ReportPicksFile {
   const raw = JSON.parse(text) as Partial<ReportPicksFile>
   const group = typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim() : '今日选股'
+  if (typeof raw.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date) ||
+      new Date(raw.date).toJSON()?.slice(0, 10) !== raw.date) throw new Error('report-picks.json: invalid trade date')
   if (!Array.isArray(raw.picks)) throw new Error('report-picks.json: picks must be an array')
-  const picks = raw.picks
-    .filter((p): p is { symbol: string; name?: string } => typeof p?.symbol === 'string' && /^\d{6}\.(SH|SZ|BJ)$/.test(p.symbol))
-    .map(p => ({ symbol: p.symbol, ...(typeof p.name === 'string' && p.name ? { name: p.name } : {}) }))
-  return { date: typeof raw.date === 'string' ? raw.date : '', group, picks }
+  const picks = raw.picks.map(p => {
+    if (typeof p?.symbol !== 'string' || !/^\d{6}\.(SH|SZ|BJ)$/.test(p.symbol)) throw new Error('report-picks.json: invalid symbol')
+    return { symbol: p.symbol, ...(typeof p.name === 'string' && p.name ? { name: p.name } : {}) }
+  })
+  return { date: raw.date, group, picks }
 }
 
 /** 要加入的、要移出的（以及是否连行一起删）、保持不变的。 */
@@ -121,11 +125,12 @@ export interface ReportPicksWatcherOptions {
   pollMs?: number
 }
 
-async function readState(file: string): Promise<ReportPicksState> {
+export async function readReportPicksState(file: string): Promise<ReportPicksState> {
   try {
     const raw = JSON.parse(await readFile(file, 'utf8')) as Partial<ReportPicksState>
     return {
       ...(typeof raw.appliedMtimeMs === 'number' ? { appliedMtimeMs: raw.appliedMtimeMs } : {}),
+      ...(typeof raw.appliedDate === 'string' ? { appliedDate: raw.appliedDate } : {}),
       addedRows: Array.isArray(raw.addedRows) ? raw.addedRows.filter((s): s is string => typeof s === 'string') : [],
     }
   } catch {
@@ -141,13 +146,19 @@ export async function checkReportPicks(options: ReportPicksWatcherOptions): Prom
   } catch {
     return undefined
   }
-  const state = await readState(options.stateFile)
-  if (state.appliedMtimeMs === mtimeMs) return undefined
+  const state = await readReportPicksState(options.stateFile)
+  if (state.appliedDate && state.appliedMtimeMs === mtimeMs) return undefined
   try {
     const picks = parseReportPicks(await readFile(options.file, 'utf8'))
-    const result = await applyReportPicks(options.bridge, picks, state)
+    if (state.appliedDate && picks.date < state.appliedDate) throw new Error(`older report ${picks.date} precedes ${state.appliedDate}`)
+    // Migrate an already-applied file without changing group membership.
+    const result = state.appliedMtimeMs === mtimeMs ? undefined : await applyReportPicks(options.bridge, picks, state)
     state.appliedMtimeMs = mtimeMs
-    await writeFile(options.stateFile, JSON.stringify(state, null, 1), 'utf8')
+    state.appliedDate = picks.date
+    const temporary = options.stateFile + '.' + process.pid + '.tmp'
+    await writeFile(temporary, JSON.stringify(state, null, 1), 'utf8')
+    await rename(temporary, options.stateFile)
+    if (!result) return undefined
     if (result.added.length > 0 || result.removed.length > 0) options.onChanged?.()
     options.log?.(`[dsh-trading/report-picks] ${picks.date} ${picks.group}: +${result.added.length} -${result.removed.length}`)
     return result
