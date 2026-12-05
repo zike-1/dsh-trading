@@ -15,6 +15,7 @@ import { StrategyView } from './StrategyView.tsx'
 import { StrategyBacktestCard, StrategyAuthorCard } from './toolview.tsx'
 import type { StrategyEditorSaveInput } from './StrategyEditor.tsx'
 import type { ScreenerEditorSaveInput } from './ScreenerEditor.tsx'
+import type { SelectionState } from './shell-faces.ts'
 import './contract.ts'
 
 import { en, zh } from './locales.ts'
@@ -32,7 +33,11 @@ interface StageViewsService {
     id: string
     titleKey: string
     order?: number
-    render: ComponentType<{ t: (key: string) => string; view: string }>
+    render: ComponentType<{
+      t: (key: string) => string
+      view: string
+      useSelection?: (<TSelected>(selector: (state: SelectionState) => TSelected) => TSelected) | undefined
+    }>
   }): void
 }
 interface BridgeService {
@@ -50,6 +55,23 @@ interface BridgeService {
   saveCustomScreener?(input: ScreenerEditorSaveInput): Promise<{ ok: true } | { ok: false; reason: string } | null>
   deleteCustomScreener?(id: string): Promise<boolean>
   resetScreener?(id: string): Promise<{ ok: boolean; changed: boolean } | null>
+  // 自选/分组池与跳图复盘（可选：老 shell 缺席时退回单股与非跳转行）。
+  getWatchlistPool?(preferredMarket?: string): {
+    kind: 'group' | 'watchlist'
+    groupName?: string | undefined
+    market?: string | undefined
+    items: Array<{ market: string; symbol: string; name?: string }>
+  }
+  focusChartOnTrade?(input: {
+    market: string
+    symbol: string
+    name?: string | undefined
+    signalDate?: string | undefined
+    entryDate: string
+    exitDate?: string | undefined
+    target?: 'entry' | 'exit' | undefined
+  }): void
+  selectInstrument?(inst: { market: string; symbol: string; name?: string }): void
 }
 
 export function apply(ctx: ClientContext): void {
@@ -80,6 +102,9 @@ export function apply(ctx: ClientContext): void {
       saveCustomScreener: faces.tradingBridge.saveCustomScreener?.bind(faces.tradingBridge),
       deleteCustomScreener: faces.tradingBridge.deleteCustomScreener?.bind(faces.tradingBridge),
       resetScreener: faces.tradingBridge.resetScreener?.bind(faces.tradingBridge),
+      getWatchlistPool: faces.tradingBridge.getWatchlistPool?.bind(faces.tradingBridge),
+      focusChartOnTrade: faces.tradingBridge.focusChartOnTrade?.bind(faces.tradingBridge),
+      selectInstrument: faces.tradingBridge.selectInstrument?.bind(faces.tradingBridge),
     }
     faces.tradingStageViews.register({
       id: 'strategy',
@@ -91,6 +116,7 @@ export function apply(ctx: ClientContext): void {
         t: t as unknown as (key: string) => string,
         view: props.view,
         bridge,
+        useSelection: props.useSelection,
       }),
     })
   })

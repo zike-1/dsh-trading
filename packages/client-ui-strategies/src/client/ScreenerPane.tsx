@@ -88,12 +88,14 @@ export interface ScreenerPaneProps {
     deleteCustomScreener?: ((id: string) => Promise<boolean>) | undefined
     resetScreener?: ((id: string) => Promise<{ ok: boolean; changed: boolean } | null>) | undefined
     fetchStrategyTombstones?: (() => Promise<string[]>) | undefined
+    selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
   }
 }
 
 export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
   const [stored] = useState<ScreenerStateStored>(() => readJson<ScreenerStateStored>(SCREENER_STORE_KEY, DEFAULT_STORED))
   const [selectedId, setSelectedId] = useState<string>(stored.screenerId ?? DEFAULT_STORED.screenerId)
+  const [showDeleted, setShowDeleted] = useState(false)
   const [paramsMap, setParamsMap] = useState<Record<string, Record<string, number>>>(stored.paramsMap ?? {})
   const [scanLimit, setScanLimit] = useState<number>(() => {
     const raw = stored.scanLimit
@@ -367,13 +369,24 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
 
   return (
     <>
-      {/* 工具行：新建选股器（管理面可用时） */}
+      {/* 工具行：新建选股器 + 已隐藏内置折叠开关（管理面可用时） */}
       {hasManagement && (
         <div className={css.mgmtRow}>
           <span />
-          <button type="button" className={css.newStrategyBtn} onClick={() => setEditor({ initial: null })}>
-            + {t('sv.mgmt.newScreener')}
-          </button>
+          <div className={css.mgmtActions}>
+            {tombstonedScreeners.length > 0 && (
+              <button
+                type="button"
+                className={css.toggleDeletedBtn}
+                onClick={() => setShowDeleted((v) => !v)}
+              >
+                {t(showDeleted ? 'sv.mgmt.hideDeleted' : 'sv.mgmt.showDeleted', { count: tombstonedScreeners.length })}
+              </button>
+            )}
+            <button type="button" className={css.newStrategyBtn} onClick={() => setEditor({ initial: null })}>
+              + {t('sv.mgmt.newScreener')}
+            </button>
+          </div>
         </div>
       )}
 
@@ -387,7 +400,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
             <div
               key={screener.id}
               className={css.strategyCard}
-              data-active={screener.id === selectedId ? 'true' : undefined}
+              data-active={screener.id === currentScreener?.id ? 'true' : undefined}
               data-disabled={scanning ? 'true' : undefined}
               onClick={() => { if (!scanning) setSelectedId(screener.id) }}
             >
@@ -424,7 +437,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
             </div>
           )
         })}
-        {tombstonedScreeners.map((screener) => (
+        {showDeleted && tombstonedScreeners.map((screener) => (
           <div key={screener.id} className={css.strategyCard} data-deleted="true">
             <div className={css.cardTitleRow}>
               <span className={css.cardTitle}>{screenerName(screener, t)}</span>

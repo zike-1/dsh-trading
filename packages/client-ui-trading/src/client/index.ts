@@ -24,7 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { ISessions, SessionTarget } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { IndicatorMarketScope, IndicatorRegistry } from '@dshtrading/indicators'
 import type { Instrument, MarketId } from './types.ts'
-import { createSelectionStore, createWatchlistGroupsStore, createWatchlistStore } from './store.ts'
+import { createSelectionStore, createWatchlistGroupsStore, createWatchlistStore, rowsFor } from './store.ts'
 import { createChartStateStore } from './chart-state.ts'
 import { indicators, unmarkCustomIndicator } from './indicator-registry.ts'
 import { customIndicatorLoader } from './indicator-load.ts'
@@ -38,7 +38,8 @@ import { SessionRail } from './SessionRail.tsx'
 import { ChatResizeHandle } from './ChatResizeHandle.tsx'
 import { foldStore, marketFoldStore } from './fold-store.ts'
 import { rightbarStore } from './rightbar-store.ts'
-import { deleteCustomIndicator, subscribeTradingBridgeReady, subscribeTradingEvents } from './api.ts'
+import { deleteCustomIndicator, putHostSelection, subscribeTradingBridgeReady, subscribeTradingEvents } from './api.ts'
+import { replayChartFocus, type ReplayChartFocus } from './replay-chart-focus.ts'
 import { wireHostWatchlistSync } from './host-watchlist-sync.ts'
 import { wireHostChartSync } from './host-chart-sync.ts'
 import './tokens.css'
@@ -180,8 +181,68 @@ export function apply(ctx: ClientContext): void {
   ctx.reflect.provide('tradingStageViews', stageViews)
 
   // 视图包的桥依赖面：provide tradingBridge（K线/策略/知识卡 fetch + SSE 订阅
-  // 共享单例）。视图包不 import shell 内部模块，只经服务 inject。
-  ctx.reflect.provide('tradingBridge', createTradingBridgeService())
+  // 共享单例 + 当前自选/分组池与跳图复盘动作）。视图包不 import shell 内部模块，只经服务 inject。
+  ctx.reflect.provide('tradingBridge', createTradingBridgeService({
+    getWatchlistPool: (preferredMarket?: string) => {
+      const { groups, activeGroupId } = watchlistGroups.getSnapshot()
+      const snap = watchlists.getSnapshot()
+      const activeGroup = activeGroupId ? groups.find(g => g.id === activeGroupId) : undefined
+      if (activeGroup) {
+        const markets: MarketId[] = ['cn', 'hk', 'us', 'crypto', 'futures', 'global']
+        const members: Array<{ market: string; symbol: string; name?: string }> = []
+        for (const m of markets) {
+          for (const row of rowsFor(snap, m)) {
+            if (row.groups?.includes(activeGroup.id)) {
+              members.push({ market: row.market || m, symbol: row.symbol, ...(row.name ? { name: row.name } : {}) })
+            }
+          }
+        }
+        if (members.length > 0) {
+          return { kind: 'group' as const, groupName: activeGroup.name, items: members }
+        }
+      }
+      const m = (preferredMarket && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(preferredMarket)
+        ? preferredMarket
+        : 'cn') as MarketId
+      const rows = watchlists.listFor(m)
+      return {
+        kind: 'watchlist' as const,
+        market: m,
+        items: rows.map(r => ({ market: r.market || m, symbol: r.symbol, ...(r.name ? { name: r.name } : {}) })),
+      }
+    },
+    selectInstrument: (inst) => {
+      const targetMarket = (inst.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(inst.market) ? inst.market : 'cn') as MarketId
+      const next: Instrument = { market: targetMarket, symbol: inst.symbol, ...(inst.name ? { name: inst.name } : {}) }
+      selection.applyHost(next)
+      void putHostSelection(next).catch(() => {})
+    },
+    focusChartOnTrade: (input) => {
+      const targetMarket = (input.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(input.market) ? input.market : 'cn') as MarketId
+      const code = input.symbol.replace(/\.(SH|SZ|BJ|HK)$/i, '')
+      const focus: ReplayChartFocus = {
+        market: targetMarket,
+        symbol: input.symbol,
+        target: input.target === 'exit' && input.exitDate ? 'cross' : 'signal',
+        signalLabelKey: 'trade.buy',
+        ...(input.exitDate ? { crossLabelKey: 'trade.sell' as const } : {}),
+        diagnosisDate: input.signalDate ?? input.entryDate,
+        signal: {
+          date: input.entryDate,
+          code,
+          name: input.name ?? input.symbol,
+          industry: '',
+          crossDate: input.exitDate ?? null,
+          daysAbove: null,
+          returns: { 2: null, 3: null },
+        },
+      }
+      const next: Instrument = { market: targetMarket, symbol: input.symbol, ...(input.name ? { name: input.name } : {}) }
+      selection.applyHost(next)
+      replayChartFocus.set(focus)
+      void putHostSelection(next).catch(() => {})
+    },
+  }))
 
   // 市场快讯（2026-09-13 迁出中栏）：原 flash stage 注册已移除——快讯改为右缘
   // SessionRail 的功能页签（与定时任务/资产同款原位覆盖对话列），见 FlashPanel.tsx。

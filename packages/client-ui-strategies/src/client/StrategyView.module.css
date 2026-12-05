@@ -273,8 +273,8 @@
 }
 
 .tradesTableWrapper {
-  max-height: 260px;
-  overflow-y: auto;
+  max-height: 440px;
+  overflow: auto;
 }
 
 .tradesTable {
@@ -310,10 +310,126 @@
 
 .reasonCell {
   color: var(--dsw-futu-text-secondary);
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  max-width: 260px;
+  font-family: var(--dsw-futu-font-sans, inherit);
+  line-height: 1.4;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.stockCell {
+  font-family: var(--dsw-futu-font-sans, inherit);
   white-space: nowrap;
+}
+
+.stockName {
+  font-weight: 600;
+  color: var(--dsw-futu-text-primary);
+}
+
+.stockCode {
+  display: block;
+  font-size: 11px;
+  color: var(--dsw-futu-text-muted);
+  font-family: var(--dsw-futu-font-mono);
+}
+
+.priceStack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.subPrice {
+  font-size: 11px;
+  color: var(--dsw-futu-text-secondary);
+}
+
+.dateJumpBtn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--dsw-futu-border-active);
+  font-family: var(--dsw-futu-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: left;
+}
+
+.dateJumpBtn:hover {
+  text-decoration: underline;
+}
+
+.jumpChartBtn {
+  background: transparent;
+  border: 1px solid var(--dsw-futu-border-default);
+  border-radius: var(--dsw-futu-radius-sm);
+  color: var(--dsw-futu-border-active);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: var(--dsw-futu-font-sans, inherit);
+  transition: all 0.15s ease;
+}
+
+.jumpChartBtn:hover {
+  border-color: var(--dsw-futu-border-active);
+  background: var(--dsw-futu-bg-surface-hover);
+}
+
+.tradeRowInteractive {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tradeRowInteractive:hover {
+  background: var(--dsw-futu-bg-surface-hover);
+}
+
+.openBadge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: #d97706;
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.1);
+  font-family: var(--dsw-futu-font-sans, inherit);
+}
+
+.excursionCell {
+  white-space: nowrap;
+}
+
+.excursionSep {
+  color: var(--dsw-futu-text-muted);
+  margin: 0 4px;
+}
+
+.mgmtActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toggleDeletedBtn {
+  background: transparent;
+  border: 1px dashed var(--dsw-futu-border-default);
+  border-radius: var(--dsw-futu-radius-sm);
+  color: var(--dsw-futu-text-muted);
+  font-size: 12px;
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.toggleDeletedBtn:hover {
+  color: var(--dsw-futu-text-primary);
+  border-color: var(--dsw-futu-border-active);
 }
 
 .emptyState {

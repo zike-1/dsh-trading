@@ -460,7 +460,9 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
           following = true
           pollTimer.current = window.setTimeout(() => { void update(false) }, 2000)
         } else if (result.state === 'generated' && following) {
-          setDate(result.date)
+          setDate(current => !current || result.date >= current ? result.date : current)
+          setReportRound(n => n + 1)
+        } else if (result.state === 'skipped' && following) {
           setReportRound(n => n + 1)
         }
       } catch {
@@ -550,7 +552,7 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
           ) : null}
         </div>
         {tab === 'report' && generation.state !== 'idle' && generation.state !== 'running' && (
-          <div className={ui.lead} role="status">{generation.state === 'generated'
+          <div className={generation.state === 'generated' && generation.published ? ui.lead : ui.note} role="status">{generation.state === 'generated'
             ? t(generation.published ? 'report.regenerated' : 'report.notSynced', { date: generation.date, reason: generation.reason })
             : generation.state === 'skipped' ? generation.reason
             : generation.reason ? t('report.generateFailedDetail', { reason: generation.reason }) : t('report.generateError')}</div>

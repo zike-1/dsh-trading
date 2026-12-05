@@ -473,6 +473,18 @@ const CASES: readonly WriteCase[] = [
       return 1
     },
   },
+  {
+    name: 'POST /reports/regenerate 启动后台日报生成（纯后台作业，不发 store 失效信号）',
+    method: 'POST',
+    pathname: '/reports/regenerate',
+    store: null,
+    readSub: '/reports/regenerate',
+    run: async (call) => {
+      const res = await call('POST', '/reports/regenerate', {})
+      expect(res.status).toBe(200)
+      return 1
+    },
+  },
 ]
 
 async function makeWiredCtx(emitted: string[]): Promise<{ registered: Route[] }> {

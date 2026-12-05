@@ -1,12 +1,12 @@
 /**
- * 策略板块主视图（对齐 docs/design/strategy-tab.md §3.4 与 Review 规范）。
+ * 策略板块主视图（对齐 docs/design/strategy-tab.md §3.4 与 Z 哥体系升级）。
  *
  * 结构（自上而下，两级分区）：
  *   1. 分区分段控件（选股策略 | 量化策略）
- *   2a. 选股策略 → ScreenerPane（内置选股器卡 + 参数/扫描池 + 进度 + 命中表）
- *   2b. 量化策略 → 周期分段控件（短线 | 波段 | 长线）+ 策略卡列表
- *       + 参数配置与回测控制栏（参数输入 + 标的周期 + 运行回测）
- *       + 结果区：8 指标卡 + 权益曲线 (lightweight-charts) + 交易明细流水表
+ *   2a. 选股策略 → ScreenerPane（选股器卡 + 参数/扫描池 + 进度 + 命中表）
+ *   2b. 量化策略 → 周期分段控件（短线 | 波段 | 长线）+ 策略卡列表（默认收起已删灰卡）
+ *       + 参数配置与回测范围（当前股票 | 自选/分组批量，750 根日 K ≈ 近 3 年）
+ *       + 结果区：汇总指标卡 + 权益曲线（单股） + 过往交易详情表（含买入触发依据、期间最高浮盈/最大浮亏、一键跳回 K 线定位）
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createChart, ColorType, AreaSeries, type IChartApi, type ISeriesApi } from 'lightweight-charts'
@@ -22,6 +22,7 @@ import {
   type StrategyDefinition,
   type BacktestResult,
   type CustomStrategyRecord,
+  type StrategySignal,
   type Kline,
 } from '@dshtrading/strategies'
 import { readJson, writeJson, type SelectionState } from './shell-faces.ts'
@@ -31,24 +32,30 @@ import { StrategyEditor, type StrategyEditorSaveInput } from './StrategyEditor.t
 import type { StrategyLocaleKey } from './contract.ts'
 import {
   strategyName, strategySummary, paramLabel,
-  exitReasonText,
+  exitReasonText, screenerReason,
 } from './strategy-locale.ts'
 export { strategyName, strategySummary, paramLabel, exitReasonText } from './strategy-locale.ts'
 import css from './StrategyView.module.css'
 
 type StrategySection = 'screener' | 'quant'
+type BacktestScope = 'single' | 'pool'
 
 interface StrategyStateStored {
   section?: StrategySection
+  scope?: BacktestScope
   strategyId: string
   paramsMap: Record<string, Record<string, number>>
   horizon: StrategyHorizon
 }
 
 const STRATEGY_STORE_KEY = 'dshtrading.strategy.v1'
+/** 单股/批量统一拉取近 750 根日 K（约 3 年 A 股交易日），给足策略检验样本。 */
+const BACKTEST_DAILY_BARS = 750
+/** 自选/分组批量回测并发上限。 */
+const BATCH_CONCURRENCY = 4
 
 const DEFAULT_STORED: StrategyStateStored = {
-  strategyId: 'donchian-breakout',
+  strategyId: 'zt-shaofu-b1',
   paramsMap: {},
   horizon: 'short',
 }
@@ -65,7 +72,17 @@ function formatNum(val: number, decimals = 2): string {
   return val.toFixed(decimals)
 }
 
-function formatDate(timestamp: number): string {
+const SHANGHAI_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+
+function formatMarketDate(timestamp: number, market: string): string {
+  if (market === 'cn' || market === 'hk' || market === 'futures') {
+    return SHANGHAI_DAY_FMT.format(new Date(timestamp))
+  }
   const d = new Date(timestamp)
   const y = d.getFullYear()
   const m = String(d.getMonth() + 1).padStart(2, '0')
@@ -73,64 +90,266 @@ function formatDate(timestamp: number): string {
   return `${y}-${m}-${day}`
 }
 
+export interface EnrichedTradeRow {
+  key: string
+  status: 'closed' | 'holding' | 'pending'
+  market: string
+  symbol: string
+  name?: string | undefined
+  signalDate: string
+  entryDate: string
+  entryPrice: number
+  exitDate?: string | undefined
+  exitPrice?: number | undefined
+  holdingBars: number
+  entryReason: string
+  entryReasonKey?: string | undefined
+  entryReasonParams?: Readonly<Record<string, string | number>> | undefined
+  maxFavorablePct: number
+  maxAdversePct: number
+  returnPercent: number
+  exitReason: string
+  exitReasonKey?: string | undefined
+  exitReasonParams?: Readonly<Record<string, string | number>> | undefined
+  sortTime: number
+}
+
+interface BatchBacktestSummary {
+  stocksCovered: number
+  totalTrades: number
+  openCount: number
+  winRate: number
+  profitFactor: number
+  avgReturn: number
+  avgMfe: number
+  avgMae: number
+  trades: EnrichedTradeRow[]
+}
+
+/** 从单只股票的 K 线与回测结果提取包含买入依据、期间最高浮盈/最大浮亏及未平仓信号的完整交易明细。 */
+export function buildEnrichedTrades(
+  bars: readonly Kline[],
+  backtest: BacktestResult,
+  inst: { market: string; symbol: string; name?: string },
+): EnrichedTradeRow[] {
+  if (bars.length === 0) return []
+  const signalMap = new Map<number, StrategySignal>()
+  for (const sig of backtest.signals) {
+    if (sig.index >= 0 && sig.index < bars.length) {
+      signalMap.set(sig.index, sig)
+    }
+  }
+
+  const closedRows: EnrichedTradeRow[] = backtest.trades.map((tr, idx) => {
+    const entrySig = signalMap.get(tr.entryIndex - 1)
+    const signalBar = tr.entryIndex > 0 ? bars[tr.entryIndex - 1] : bars[tr.entryIndex]
+    const signalDate = formatMarketDate(entrySig?.time ?? signalBar?.openTime ?? tr.entryTime, inst.market)
+    const entryDate = formatMarketDate(tr.entryTime, inst.market)
+    const exitDate = formatMarketDate(tr.exitTime, inst.market)
+
+    const sliceEnd = Math.max(tr.entryIndex + 1, tr.exitIndex)
+    const holdSlice = bars.slice(tr.entryIndex, sliceEnd)
+    let maxHigh = tr.exitPrice
+    let minLow = tr.exitPrice
+    for (const b of holdSlice) {
+      if (b.high > maxHigh) maxHigh = b.high
+      if (b.low < minLow) minLow = b.low
+    }
+    const maxFavorablePct = tr.entryPrice > 0 ? ((maxHigh / tr.entryPrice) - 1) * 100 : 0
+    const maxAdversePct = tr.entryPrice > 0 ? ((minLow / tr.entryPrice) - 1) * 100 : 0
+
+    return {
+      key: `${inst.symbol}-closed-${tr.entryIndex}-${idx}`,
+      status: 'closed',
+      market: inst.market,
+      symbol: inst.symbol,
+      name: inst.name,
+      signalDate,
+      entryDate,
+      entryPrice: tr.entryPrice,
+      exitDate,
+      exitPrice: tr.exitPrice,
+      holdingBars: tr.holdingBars,
+      entryReason: entrySig?.reason ?? '--',
+      entryReasonKey: entrySig?.reasonKey,
+      entryReasonParams: entrySig?.reasonParams,
+      maxFavorablePct,
+      maxAdversePct,
+      returnPercent: tr.returnPercent,
+      exitReason: tr.exitReason,
+      exitReasonKey: tr.exitReasonKey,
+      exitReasonParams: tr.exitReasonParams,
+      sortTime: tr.entryTime,
+    }
+  })
+
+  // 检查最后一笔平仓之后是否仍有未平仓持仓或最后一根 K 线刚触发的新入场信号
+  const openRows: EnrichedTradeRow[] = []
+  const lastClosed = backtest.trades.length > 0 ? backtest.trades[backtest.trades.length - 1] : undefined
+  const scanFrom = lastClosed ? lastClosed.exitIndex : 0
+  let openEntrySig: StrategySignal | null = null
+  for (let i = scanFrom; i < bars.length; i++) {
+    const sig = signalMap.get(i)
+    if (!sig) continue
+    if (sig.action === 'entry' && openEntrySig === null) {
+      openEntrySig = sig
+    } else if (sig.action === 'exit' && openEntrySig !== null && i < bars.length - 1) {
+      // 若 exit 不在最后一根 bar，则 engine 已在 i+1 平仓，重置
+      openEntrySig = null
+    }
+  }
+
+  if (openEntrySig !== null) {
+    const lastBar = bars[bars.length - 1]!
+    const sigDate = formatMarketDate(openEntrySig.time, inst.market)
+    if (openEntrySig.index === bars.length - 1) {
+      openRows.push({
+        key: `${inst.symbol}-pending-${openEntrySig.index}`,
+        status: 'pending',
+        market: inst.market,
+        symbol: inst.symbol,
+        name: inst.name,
+        signalDate: sigDate,
+        entryDate: sigDate,
+        entryPrice: lastBar.close,
+        holdingBars: 0,
+        entryReason: openEntrySig.reason,
+        entryReasonKey: openEntrySig.reasonKey,
+        entryReasonParams: openEntrySig.reasonParams,
+        maxFavorablePct: 0,
+        maxAdversePct: 0,
+        returnPercent: 0,
+        exitReason: '',
+        sortTime: lastBar.openTime + 1,
+      })
+    } else {
+      const entryIdx = openEntrySig.index + 1
+      const entryBar = bars[entryIdx]!
+      const ep = entryBar.open
+      const holdSlice = bars.slice(entryIdx)
+      let maxHigh = ep
+      let minLow = ep
+      for (const b of holdSlice) {
+        if (b.high > maxHigh) maxHigh = b.high
+        if (b.low < minLow) minLow = b.low
+      }
+      const mfe = ep > 0 ? ((maxHigh / ep) - 1) * 100 : 0
+      const mae = ep > 0 ? ((minLow / ep) - 1) * 100 : 0
+      const unrealPct = ep > 0 ? ((lastBar.close / ep) - 1) * 100 : 0
+      openRows.push({
+        key: `${inst.symbol}-holding-${entryIdx}`,
+        status: 'holding',
+        market: inst.market,
+        symbol: inst.symbol,
+        name: inst.name,
+        signalDate: sigDate,
+        entryDate: formatMarketDate(entryBar.openTime, inst.market),
+        entryPrice: ep,
+        exitDate: formatMarketDate(lastBar.openTime, inst.market),
+        exitPrice: lastBar.close,
+        holdingBars: bars.length - entryIdx,
+        entryReason: openEntrySig.reason,
+        entryReasonKey: openEntrySig.reasonKey,
+        entryReasonParams: openEntrySig.reasonParams,
+        maxFavorablePct: mfe,
+        maxAdversePct: mae,
+        returnPercent: unrealPct,
+        exitReason: '',
+        sortTime: entryBar.openTime,
+      })
+    }
+  }
+
+  closedRows.sort((a, b) => b.sortTime - a.sortTime)
+  return [...openRows, ...closedRows]
+}
+
 export type UseStoreState<TState> = <TSelected>(selector: (state: TState) => TSelected) => TSelected
+
+export interface WatchlistPoolInfo {
+  kind: 'group' | 'watchlist'
+  groupName?: string | undefined
+  market?: string | undefined
+  items: Array<{ market: string; symbol: string; name?: string }>
+}
 
 export interface StrategyViewProps {
   t: (key: StrategyLocaleKey, params?: Record<string, unknown>) => string
-  /** 中栏活动视图 id（tradingStageViews.render 透传；本视图固定 strategy，未用）。 */
   view?: string
-  /** 桥面（shell 的 tradingBridge 服务；未注入时空跑——视图静默空态）。
-   *  管理方法（策略管理，2026-09-07）为可选：老 shell 缺席时管理动作降级隐藏。 */
   bridge: {
     fetchKlines: (market: string, symbol: string, interval: string, limit: number) => Promise<Kline[]>
     fetchCustomStrategies: () => Promise<Array<{ id: string; title: string; horizon: string; summary: string; paramsJson: string; computeSource: string }>>
     fetchSymbols: (market: string) => Promise<Array<{ symbol: string; name?: string }>>
-    subscribeTradingEvents: (handlers: { strategies?: () => void }) => () => void
+    subscribeTradingEvents: (handlers: { strategies?: () => void; watchlists?: () => void }) => () => void
     saveCustomStrategy?: ((input: StrategyEditorSaveInput) => Promise<{ ok: true } | { ok: false; reason: string } | null>) | undefined
     deleteCustomStrategy?: ((id: string) => Promise<boolean>) | undefined
     resetStrategy?: ((id: string) => Promise<{ ok: boolean; changed: boolean } | null>) | undefined
     fetchStrategyTombstones?: (() => Promise<string[]>) | undefined
+    fetchCustomScreeners?: (() => Promise<Array<Record<string, unknown>>>) | undefined
+    saveCustomScreener?: ((input: import('./ScreenerEditor.tsx').ScreenerEditorSaveInput) => Promise<{ ok: true } | { ok: false; reason: string } | null>) | undefined
+    deleteCustomScreener?: ((id: string) => Promise<boolean>) | undefined
+    resetScreener?: ((id: string) => Promise<{ ok: boolean; changed: boolean } | null>) | undefined
+    getWatchlistPool?: ((preferredMarket?: string) => WatchlistPoolInfo) | undefined
+    focusChartOnTrade?: ((input: {
+      market: string
+      symbol: string
+      name?: string | undefined
+      signalDate?: string | undefined
+      entryDate: string
+      exitDate?: string | undefined
+      target?: 'entry' | 'exit' | undefined
+    }) => void) | undefined
+    selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
   }
-  useSelection?: UseStoreState<SelectionState>
+  useSelection?: UseStoreState<SelectionState> | undefined
 }
 
 export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
-  const instrument = useSelection ? useSelection((s) => s.instrument) : null
-  const market = instrument?.market ?? 'crypto'
-  const symbol = instrument?.symbol ?? 'BTCUSDT'
+  const bridgeRef = useRef(bridge)
+  if (bridgeRef.current === null) bridgeRef.current = bridge
+  const stableBridge = bridgeRef.current
 
-  // 1. 本地存储持久化状态
+  const selectedInstrument = useSelection ? useSelection((s) => s.instrument) : null
+  const [poolVersion, setPoolVersion] = useState(0)
+
+  const poolSnapshot = useMemo<WatchlistPoolInfo | null>(() => {
+    void poolVersion
+    if (!stableBridge?.getWatchlistPool) return null
+    return stableBridge.getWatchlistPool(selectedInstrument?.market ?? 'cn')
+  }, [stableBridge, selectedInstrument?.market, poolVersion])
+
+  const activeInst = useMemo(() => {
+    if (selectedInstrument) return selectedInstrument
+    if (poolSnapshot && poolSnapshot.items.length > 0) return poolSnapshot.items[0]!
+    if (useSelection || stableBridge?.getWatchlistPool) {
+      return { market: 'cn', symbol: '600519.SH' }
+    }
+    return { market: 'crypto', symbol: 'BTCUSDT' }
+  }, [selectedInstrument, poolSnapshot, useSelection, stableBridge])
+
+  const market = activeInst.market
+  const symbol = activeInst.symbol
+  const symbolName = activeInst.name
+
   const [stored] = useState<StrategyStateStored>(() => {
     return readJson<StrategyStateStored>(STRATEGY_STORE_KEY, DEFAULT_STORED)
   })
 
-  // section 白名单：旧存档缺省 quant；手改出的脏值回落 quant，避免渲染出
-  // 「头部选择器隐藏但量化内容还在」的半套 UI
   const [section, setSection] = useState<StrategySection>(stored.section === 'screener' ? 'screener' : 'quant')
+  const [scope, setScope] = useState<BacktestScope>(stored.scope === 'pool' ? 'pool' : 'single')
   const [horizon, setHorizon] = useState<StrategyHorizon>(stored.horizon ?? 'short')
-  const [selectedId, setSelectedId] = useState<string>(stored.strategyId ?? 'donchian-breakout')
+  const [selectedId, setSelectedId] = useState<string>(stored.strategyId ?? 'zt-shaofu-b1')
   const [paramsMap, setParamsMap] = useState<Record<string, Record<string, number>>>(stored.paramsMap ?? {})
+  const [showDeleted, setShowDeleted] = useState(false)
 
-  // 2. 自定义策略名册（issue #31 / P2）+ 策略管理（2026-09-07）：桥拉取记录与
-  // 墓碑 → 校验（Worker 熔断）→ applyStrategyManagement 合成名册（内置 − 墓碑、
-  // 覆盖记录原位替换、自定义追加）；SSE 'strategies' 信号到达时重拉。
-  // 桥来自 shell 的 tradingBridge 服务（未注入时跳过拉取，视图空态）。
   const [customDefs, setCustomDefs] = useState<StrategyDefinition[]>([])
   const [records, setRecords] = useState<CustomStrategyRecord[]>([])
   const [tombstones, setTombstones] = useState<string[]>([])
-  // 桥引用稳定化（防御）：上游若每次 render 传新 bridge 字面量，[bridge] 依赖会
-  // 自激振荡（每帧 loadCards → setState → 新 bridge → …，实证 fetch 风暴）。
-  // 锁定首见引用；真换桥实例需重挂视图，语义可接受。
-  const bridgeRef = useRef(bridge)
-  if (bridgeRef.current === null) bridgeRef.current = bridge
-  const stableBridge = bridgeRef.current
-  // 编辑器保存后的立即重拉触发器（SSE 缺席的老宿主也能即时上榜）。
   const [reloadKey, setReloadKey] = useState(0)
+
   useEffect(() => {
     if (stableBridge === undefined) return
     let cancelled = false
-    // generation 令牌：SSE 突发时同一 effect 内会并发起多个 load()，后完成的
-    // 旧响应不得覆盖新状态——只允许最新一代落 setState。
     let generation = 0
     const load = async () => {
       const gen = ++generation
@@ -139,10 +358,10 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         const defs: StrategyDefinition[] = []
         const validRecords: CustomStrategyRecord[] = []
         for (const record of rawRecords) {
-          const result = await validateCustomStrategy(record as never)
-          if (result.ok) {
-            defs.push(result.definition)
-            validRecords.push(result.record)
+          const res = await validateCustomStrategy(record as never)
+          if (res.ok) {
+            defs.push(res.definition)
+            validRecords.push(res.record)
           }
         }
         const deleted = stableBridge.fetchStrategyTombstones !== undefined
@@ -157,32 +376,36 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
       }
     }
     void load()
-    const unsubscribe = stableBridge.subscribeTradingEvents({ strategies: () => { void load() } })
+    const unsubscribe = stableBridge.subscribeTradingEvents({
+      strategies: () => { void load() },
+      watchlists: () => { setPoolVersion((v) => v + 1) },
+    })
     return () => { cancelled = true; unsubscribe() }
   }, [stableBridge, reloadKey])
 
-  // 名册 = 内置 − 墓碑，覆盖记录原位替换，自定义追加（策略管理统一合成）。
   const allStrategies = useMemo<StrategyDefinition[]>(
     () => applyStrategyManagement(strategyParadigms, customDefs, tombstones),
     [customDefs, tombstones],
   )
 
-  // 来源徽标词汇：已修改内置（store 有同 id 覆盖记录）/ 自定义。
   const modifiedIds = useMemo(
     () => new Set(records.map((r) => r.id).filter((id) => isBuiltinStrategyId(id))),
     [records],
   )
 
-  // 编辑器状态：null = 关闭；record = null 新建，否则编辑预填（内置经
-  // builtinStrategyRecord 导出自包含源码）。
   const [editor, setEditor] = useState<{ initial: CustomStrategyRecord | null } | null>(null)
 
-  const currentStrategy = useMemo<StrategyDefinition | null>(() => {
-    // 全部内置被删且无自定义时名册可为空（策略管理边界）：返回 null 走空态。
-    return allStrategies.find((s) => s.id === selectedId) ?? allStrategies[0] ?? null
-  }, [allStrategies, selectedId])
+  const horizonStrategies = useMemo(() => {
+    return allStrategies.filter((s) => s.horizon === horizon)
+  }, [allStrategies, horizon])
 
-  // 当前策略对应的参数
+  const currentStrategy = useMemo<StrategyDefinition | null>(() => {
+    if (allStrategies.length === 0) return null
+    return horizonStrategies.find((s) => s.id === selectedId)
+      ?? horizonStrategies[0]
+      ?? null
+  }, [allStrategies, horizonStrategies, selectedId])
+
   const currentParams = useMemo<Record<string, number>>(() => {
     if (currentStrategy === null) return {}
     const custom = paramsMap[currentStrategy.id] ?? {}
@@ -193,23 +416,28 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     return res
   }, [currentStrategy, paramsMap])
 
-  // 3. 回测运行状态
   const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState<BacktestResult | null>(null)
+  const [singleResult, setSingleResult] = useState<{ backtest: BacktestResult; trades: EnrichedTradeRow[] } | null>(null)
+  const [batchResult, setBatchResult] = useState<BatchBacktestSummary | null>(null)
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const runSeqRef = useRef(0)
 
-  // 4. 图表容器 ref
   const chartContainerRef = useRef<HTMLDivElement | null>(null)
   const chartApiRef = useRef<IChartApi | null>(null)
   const seriesApiRef = useRef<ISeriesApi<'Area'> | null>(null)
 
-  // 同步持久化
   useEffect(() => {
-    const nextState: StrategyStateStored = { section, strategyId: selectedId, paramsMap, horizon }
+    const nextState: StrategyStateStored = {
+      section,
+      scope,
+      strategyId: currentStrategy?.id ?? selectedId,
+      paramsMap,
+      horizon,
+    }
     writeJson(STRATEGY_STORE_KEY, nextState)
-  }, [section, selectedId, paramsMap, horizon])
+  }, [section, scope, currentStrategy?.id, selectedId, paramsMap, horizon])
 
-  // 切换 horizon 时自动选择该分类下的第一个策略
   const switchHorizon = (h: StrategyHorizon) => {
     setHorizon(h)
     const firstInHorizon = allStrategies.find((s) => s.horizon === h)
@@ -229,9 +457,6 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     }))
   }
 
-  /* ---------------- 策略管理动作（2026-09-07） ----------------
-     老壳（桥无管理方法）时按钮不渲染（管理面缺席降级），动作函数不做兜底。 */
-
   const forgetLocalParams = (id: string) => {
     setParamsMap((prev) => {
       if (prev[id] === undefined) return prev
@@ -246,20 +471,17 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     if (!window.confirm(t('sv.mgmt.confirmDelete'))) return
     await stableBridge.deleteCustomStrategy(strat.id)
     forgetLocalParams(strat.id)
-    // 删除对象正被选中 → 回落到名册第一个可用策略（墓碑生效后 currentStrategy 兜底）。
     if (selectedId === strat.id) setSelectedId('')
   }
 
   const handleRestoreStrategy = async (id: string) => {
     if (stableBridge.resetStrategy === undefined) return
-    // 已修改内置 = 覆盖记录将被清除且不可恢复（出厂代码不受影响），需显式确认。
     if (modifiedIds.has(id) && !window.confirm(t('sv.mgmt.confirmRestore'))) return
-    const result = await stableBridge.resetStrategy(id)
-    if (result !== null && result.ok) forgetLocalParams(id)
+    const res = await stableBridge.resetStrategy(id)
+    if (res !== null && res.ok) forgetLocalParams(id)
   }
 
   const handleEditStrategy = (strat: StrategyDefinition) => {
-    // 内置/已修改内置：从代码定义导出自包含源码预填；自定义：用 store 原记录。
     const record = modifiedIds.has(strat.id) || !isBuiltinStrategyId(strat.id)
       ? records.find((r) => r.id === strat.id) ?? null
       : builtinStrategyRecord(strat)
@@ -271,16 +493,16 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     return stableBridge.saveCustomStrategy(input)
   }
 
-  // 运行回测（拉取 300 根日 K，对齐各主流交易所如 OKX 单次 300 根上限，并保障 250 根长线策略有充足样本窗口）
-  const handleRunBacktest = async () => {
-    if (currentStrategy === null) return
+  const runSingleBacktest = async (strat: StrategyDefinition, params: Record<string, number>) => {
+    const seq = ++runSeqRef.current
     setLoading(true)
     setErrorMsg(null)
     try {
-      const barsRaw = await stableBridge.fetchKlines(market, symbol, '1d', 300)
+      const barsRaw = await stableBridge.fetchKlines(market, symbol, '1d', BACKTEST_DAILY_BARS)
+      if (runSeqRef.current !== seq) return
       if (!barsRaw || barsRaw.length === 0) {
         setErrorMsg(t('sv.error.noKlines'))
-        setResult(null)
+        setSingleResult(null)
         return
       }
       const klines: Kline[] = barsRaw.map((b) => ({
@@ -291,19 +513,140 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         close: b.close,
         volume: b.volume,
       }))
-      const backtestResult = run(klines, currentStrategy, currentParams)
-      setResult(backtestResult)
+      const backtest = run(klines, strat, params)
+      const trades = buildEnrichedTrades(klines, backtest, { market, symbol, name: symbolName })
+      setSingleResult({ backtest, trades })
     } catch (e) {
+      if (runSeqRef.current !== seq) return
       setErrorMsg(`${t('sv.error.failed')}: ${String((e as Error)?.message ?? e)}`)
-      setResult(null)
+      setSingleResult(null)
     } finally {
-      setLoading(false)
+      if (runSeqRef.current === seq) setLoading(false)
     }
   }
 
-  // 挂载与更新权益曲线图表
+  const runPoolBacktest = async (strat: StrategyDefinition, params: Record<string, number>) => {
+    const seq = ++runSeqRef.current
+    const pool = stableBridge.getWatchlistPool
+      ? stableBridge.getWatchlistPool(market)
+      : { kind: 'watchlist' as const, items: (await stableBridge.fetchSymbols(market)).slice(0, 30).map((s) => ({ market, symbol: s.symbol, name: s.name })) }
+    if (runSeqRef.current !== seq) return
+    if (pool.items.length === 0) {
+      setErrorMsg(t('sv.pool.empty'))
+      setBatchResult(null)
+      return
+    }
+
+    setLoading(true)
+    setErrorMsg(null)
+    setBatchProgress({ done: 0, total: pool.items.length })
+
+    let cursor = 0
+    let done = 0
+    let stocksCovered = 0
+    const allRows: EnrichedTradeRow[] = []
+
+    const worker = async () => {
+      while (cursor < pool.items.length && runSeqRef.current === seq) {
+        const item = pool.items[cursor]!
+        cursor += 1
+        try {
+          const barsRaw = await stableBridge.fetchKlines(item.market, item.symbol, '1d', BACKTEST_DAILY_BARS)
+          if (runSeqRef.current !== seq) return
+          if (barsRaw && barsRaw.length > 0) {
+            const klines: Kline[] = barsRaw.map((b) => ({
+              openTime: b.openTime,
+              open: b.open,
+              high: b.high,
+              low: b.low,
+              close: b.close,
+              volume: b.volume,
+            }))
+            const bt = run(klines, strat, params)
+            stocksCovered += 1
+            allRows.push(...buildEnrichedTrades(klines, bt, item))
+          }
+        } catch {
+          /* 单只拉取异常不中断全组回测 */
+        }
+        done += 1
+        if (runSeqRef.current === seq) {
+          setBatchProgress({ done, total: pool.items.length })
+        }
+      }
+    }
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, pool.items.length) }, () => worker()))
+      if (runSeqRef.current !== seq) return
+
+      const openRows = allRows.filter((r) => r.status !== 'closed').sort((a, b) => b.sortTime - a.sortTime)
+      const closedRows = allRows.filter((r) => r.status === 'closed').sort((a, b) => b.sortTime - a.sortTime)
+
+      const totalTrades = closedRows.length
+      let wins = 0
+      let grossGain = 0
+      let grossLoss = 0
+      let sumReturn = 0
+      let sumMfe = 0
+      let sumMae = 0
+      for (const tr of closedRows) {
+        if (tr.returnPercent > 0) {
+          wins += 1
+          grossGain += tr.returnPercent
+        } else if (tr.returnPercent < 0) {
+          grossLoss += Math.abs(tr.returnPercent)
+        }
+        sumReturn += tr.returnPercent
+        sumMfe += tr.maxFavorablePct
+        sumMae += tr.maxAdversePct
+      }
+
+      setBatchResult({
+        stocksCovered,
+        totalTrades,
+        openCount: openRows.length,
+        winRate: totalTrades > 0 ? (wins / totalTrades) * 100 : 0,
+        profitFactor: grossLoss > 0 ? grossGain / grossLoss : (grossGain > 0 ? Infinity : 0),
+        avgReturn: totalTrades > 0 ? sumReturn / totalTrades : 0,
+        avgMfe: totalTrades > 0 ? sumMfe / totalTrades : 0,
+        avgMae: totalTrades > 0 ? sumMae / totalTrades : 0,
+        trades: [...openRows, ...closedRows],
+      })
+    } finally {
+      if (runSeqRef.current === seq) {
+        setLoading(false)
+        setBatchProgress(null)
+      }
+    }
+  }
+
+  const handleRunBacktest = () => {
+    if (currentStrategy === null) return
+    if (scope === 'pool') {
+      void runPoolBacktest(currentStrategy, currentParams)
+    } else {
+      void runSingleBacktest(currentStrategy, currentParams)
+    }
+  }
+
+  // 单股模式下：切换左侧股票或切换策略卡时自动计算最新 750 根日 K 回测；
+  // 批量模式下：切换策略卡时清空上一次旧策略汇总，等待用户点「运行批量回测」。
   useEffect(() => {
-    if (!chartContainerRef.current || !result || result.equity.length === 0) {
+    if (section !== 'quant' || currentStrategy === null) return
+    if (scope === 'single') {
+      void runSingleBacktest(currentStrategy, currentParams)
+    } else {
+      setBatchResult(null)
+      setErrorMsg(null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, scope, market, symbol, currentStrategy?.id])
+
+  // 挂载与更新单股权益曲线图表（深浅色主题自适应网格色）
+  useEffect(() => {
+    const bt = scope === 'single' ? singleResult?.backtest : null
+    if (!chartContainerRef.current || !bt || bt.equity.length === 0) {
       return
     }
 
@@ -322,19 +665,19 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: 'rgba(0, 0, 0, 0.04)' },
-        horzLines: { color: 'rgba(0, 0, 0, 0.04)' },
+        vertLines: { color: 'rgba(142, 149, 163, 0.08)' },
+        horzLines: { color: 'rgba(142, 149, 163, 0.08)' },
       },
       timeScale: {
-        borderColor: '#e3e6ea',
+        borderColor: 'rgba(142, 149, 163, 0.18)',
         timeVisible: false,
       },
       rightPriceScale: {
-        borderColor: '#e3e6ea',
+        borderColor: 'rgba(142, 149, 163, 0.18)',
       },
     })
 
-    const isPositive = result.metrics.totalReturn >= 0
+    const isPositive = bt.metrics.totalReturn >= 0
     const areaSeries = chart.addSeries(AreaSeries, {
       topColor: isPositive ? 'rgba(230, 69, 69, 0.35)' : 'rgba(43, 164, 113, 0.35)',
       bottomColor: isPositive ? 'rgba(230, 69, 69, 0.02)' : 'rgba(43, 164, 113, 0.02)',
@@ -342,7 +685,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
       lineWidth: 2,
     })
 
-    const chartData = result.equity.map((pt) => ({
+    const chartData = bt.equity.map((pt) => ({
       time: Math.floor(pt.time / 1000) as unknown as string,
       value: pt.equity,
     }))
@@ -369,25 +712,183 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
       chartApiRef.current = null
       seriesApiRef.current = null
     }
-    // 依赖含 section：图表容器在量化分支内，切到选股分区会卸载容器。
-    // 不跟随 section 的话，切回量化后挂载的是新容器而 effect 不重跑——
-    // result 还在、权益曲线却空白，旧 chart 实例还挂在 ref 上失联。
-  }, [result, section])
+  }, [singleResult, section, scope])
 
-  const horizonStrategies = useMemo(() => {
-    return allStrategies.filter((s) => s.horizon === horizon)
-  }, [allStrategies, horizon])
-
-  // 管理面可用性（老壳无桥管理方法 → 整组管理动作降级隐藏）。
   const mgmtAvailable = stableBridge.deleteCustomStrategy !== undefined
     && stableBridge.saveCustomStrategy !== undefined
     && stableBridge.resetStrategy !== undefined
 
-  // 已删内置（墓碑）：灰卡 + 恢复入口（可发现性——不展示则用户无从知道可恢复）。
   const tombstonedStrategies = useMemo<StrategyDefinition[]>(() => {
     if (!mgmtAvailable) return []
     return strategyParadigms.filter((d) => tombstones.includes(d.id))
   }, [tombstones, mgmtAvailable])
+
+  const canJumpChart = stableBridge.focusChartOnTrade !== undefined
+  const jumpToTrade = (tr: EnrichedTradeRow, target: 'entry' | 'exit' = 'entry') => {
+    if (!stableBridge.focusChartOnTrade) return
+    stableBridge.focusChartOnTrade({
+      market: tr.market,
+      symbol: tr.symbol,
+      name: tr.name,
+      signalDate: tr.signalDate,
+      entryDate: tr.entryDate,
+      exitDate: tr.status === 'closed' ? tr.exitDate : undefined,
+      target,
+    })
+  }
+
+  const poolDisplayText = useMemo(() => {
+    if (!poolSnapshot) return `${market.toUpperCase()}`
+    if (poolSnapshot.kind === 'group' && poolSnapshot.groupName) {
+      return t('sv.pool.groupLabel', { name: poolSnapshot.groupName, count: poolSnapshot.items.length })
+    }
+    return t('sv.pool.watchlistLabel', { count: poolSnapshot.items.length })
+  }, [poolSnapshot, market, t])
+
+  const renderTradesTable = (rows: EnrichedTradeRow[]) => (
+    <div className={css.tableSection}>
+      <div className={css.tableTitle}>
+        {t('sv.trades.title')} ({rows.length} {t('sv.metrics.tradeUnit')})
+      </div>
+      <div className={css.tradesTableWrapper}>
+        <table className={css.tradesTable}>
+          <thead>
+            <tr>
+              <th>{t('sv.trades.col.stock')}</th>
+              <th>{t('sv.trades.col.signalDate')}</th>
+              <th>{t('sv.trades.col.entry')}</th>
+              <th>{t('sv.trades.col.exit')}</th>
+              <th>{t('sv.trades.holdingBars')}</th>
+              <th>{t('sv.trades.col.entryReason')}</th>
+              <th>{t('sv.trades.col.excursion')}</th>
+              <th>{t('sv.trades.netReturn')}</th>
+              <th>{t('sv.trades.exitReason')}</th>
+              {canJumpChart && <th>{t('sv.trades.col.action')}</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={canJumpChart ? 10 : 9} className={css.tableEmptyCell}>
+                  {t('sv.trades.empty')}
+                </td>
+              </tr>
+            ) : (
+              rows.map((tr) => {
+                const entryTriggerText = screenerReason({
+                  reason: tr.entryReason,
+                  ...(tr.entryReasonKey !== undefined ? { reasonKey: tr.entryReasonKey } : {}),
+                  ...(tr.entryReasonParams !== undefined ? { reasonParams: tr.entryReasonParams } : {}),
+                }, t)
+                return (
+                  <tr
+                    key={tr.key}
+                    className={canJumpChart ? css.tradeRowInteractive : undefined}
+                    title={canJumpChart ? t('sv.trades.jumpHint') : undefined}
+                    onClick={canJumpChart ? () => jumpToTrade(tr, 'entry') : undefined}
+                  >
+                    <td className={css.stockCell}>
+                      <span className={css.stockName}>{tr.name ?? tr.symbol}</span>
+                      {tr.name && <span className={css.stockCode}>{tr.symbol}</span>}
+                    </td>
+                    <td>{tr.signalDate}</td>
+                    <td>
+                      <div className={css.priceStack}>
+                        {tr.status === 'pending' ? (
+                          <>
+                            <span className={css.openBadge}>{t('sv.trades.statusPendingEntry')}</span>
+                            <span className={css.subPrice}>{t('sv.trades.refClose', { price: fmtPrice(tr.entryPrice) })}</span>
+                          </>
+                        ) : (
+                          <>
+                            {canJumpChart ? (
+                              <button
+                                type="button"
+                                className={css.dateJumpBtn}
+                                onClick={(e) => { e.stopPropagation(); jumpToTrade(tr, 'entry') }}
+                              >
+                                {tr.entryDate}
+                              </button>
+                            ) : (
+                              <span>{tr.entryDate}</span>
+                            )}
+                            <span className={css.subPrice}>{fmtPrice(tr.entryPrice)}</span>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <div className={css.priceStack}>
+                        {tr.status === 'pending' ? (
+                          <span className={css.subPrice}>--</span>
+                        ) : tr.status === 'holding' ? (
+                          <>
+                            <span className={css.openBadge}>{t('sv.trades.statusHolding')}</span>
+                            {tr.exitPrice !== undefined && (
+                              <span className={css.subPrice}>{t('sv.trades.latestClose', { price: fmtPrice(tr.exitPrice) })}</span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {canJumpChart && tr.exitDate ? (
+                              <button
+                                type="button"
+                                className={css.dateJumpBtn}
+                                onClick={(e) => { e.stopPropagation(); jumpToTrade(tr, 'exit') }}
+                              >
+                                {tr.exitDate}
+                              </button>
+                            ) : (
+                              <span>{tr.exitDate ?? '--'}</span>
+                            )}
+                            <span className={css.subPrice}>{tr.exitPrice !== undefined ? fmtPrice(tr.exitPrice) : '--'}</span>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                    <td>{tr.status === 'pending' ? '--' : t('sv.trades.daysUnit', { days: tr.holdingBars })}</td>
+                    <td className={css.reasonCell} title={entryTriggerText}>{entryTriggerText}</td>
+                    <td className={css.excursionCell}>
+                      {tr.status === 'pending' ? (
+                        '--'
+                      ) : (
+                        <>
+                          <span className={css.trendUp}>{formatPercent(tr.maxFavorablePct, true)}</span>
+                          <span className={css.excursionSep}>/</span>
+                          <span className={css.trendDown}>{formatPercent(tr.maxAdversePct, true)}</span>
+                        </>
+                      )}
+                    </td>
+                    <td className={tr.returnPercent >= 0 ? css.trendUp : css.trendDown}>
+                      {tr.status === 'pending' ? '--' : formatPercent(tr.returnPercent, true)}
+                    </td>
+                    <td className={css.reasonCell}>
+                      {tr.status === 'pending'
+                        ? t('sv.trades.statusPendingEntry')
+                        : tr.status === 'holding'
+                          ? t('sv.trades.statusHolding')
+                          : exitReasonText(tr, t)}
+                    </td>
+                    {canJumpChart && (
+                      <td>
+                        <button
+                          type="button"
+                          className={css.jumpChartBtn}
+                          onClick={(e) => { e.stopPropagation(); jumpToTrade(tr, 'entry') }}
+                        >
+                          {t('sv.trades.jumpChart')}
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                )
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
 
   return (
     <div className={css.root} data-dshtrading-strategy-view="">
@@ -414,7 +915,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
 
         {section === 'quant' && (
           <>
-            {/* 2b-1. 周期分段 + 新建策略 */}
+            {/* 2b-1. 周期分段 + 已隐藏内置折叠开关 + 新建策略 */}
             <div className={css.mgmtRow}>
               <div className={css.horizonSelector} role="tablist">
                 <button
@@ -443,13 +944,24 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
                 </button>
               </div>
               {mgmtAvailable && (
-                <button type="button" className={css.newStrategyBtn} onClick={() => setEditor({ initial: null })}>
-                  + {t('sv.mgmt.new')}
-                </button>
+                <div className={css.mgmtActions}>
+                  {tombstonedStrategies.length > 0 && (
+                    <button
+                      type="button"
+                      className={css.toggleDeletedBtn}
+                      onClick={() => setShowDeleted((v) => !v)}
+                    >
+                      {t(showDeleted ? 'sv.mgmt.hideDeleted' : 'sv.mgmt.showDeleted', { count: tombstonedStrategies.length })}
+                    </button>
+                  )}
+                  <button type="button" className={css.newStrategyBtn} onClick={() => setEditor({ initial: null })}>
+                    + {t('sv.mgmt.new')}
+                  </button>
+                </div>
               )}
             </div>
 
-            {/* 策略卡片（来源徽标 + 管理操作） */}
+            {/* 策略卡片（默认只展示启用策略；展开后才显示已删内置灰卡） */}
             <div className={css.strategyCards}>
               {horizonStrategies.map((strat) => {
                 const modified = modifiedIds.has(strat.id)
@@ -458,7 +970,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
                   <div
                     key={strat.id}
                     className={css.strategyCard}
-                    data-active={strat.id === selectedId ? 'true' : undefined}
+                    data-active={strat.id === currentStrategy?.id ? 'true' : undefined}
                     onClick={() => setSelectedId(strat.id)}
                   >
                     <div className={css.cardTitleRow}>
@@ -494,7 +1006,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
                   </div>
                 )
               })}
-              {tombstonedStrategies.map((strat) => (
+              {showDeleted && tombstonedStrategies.map((strat) => (
                 <div key={strat.id} className={css.strategyCard} data-deleted="true">
                   <div className={css.cardTitleRow}>
                     <span className={css.cardTitle}>{strategyName(strat, t)}</span>
@@ -514,183 +1026,222 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
       </div>
 
       {section === 'screener' ? (
-        /* 2a. 选股策略面板 */
         <ScreenerPane t={t} market={market} bridge={stableBridge} />
-      ) : currentStrategy === null ? (
-        /* 名册为空（全部内置已删且无自定义，策略管理边界）→ 空态 */
+      ) : allStrategies.length === 0 ? (
         <div className={css.emptyState}>
           <div className={css.emptyIcon}>
             <IconStrategy size={36} />
           </div>
           <div>{t('sv.mgmt.rosterEmpty')}</div>
         </div>
-      ) : (
-        <>
-          {/* 2b-2. 参数调节与运行条 */}
-      <div className={css.configBar}>
-        {currentStrategy.params.map((p) => (
-          <div key={p.key} className={css.paramGroup}>
-            <label className={css.paramLabel}>{paramLabel(currentStrategy, p, t)}:</label>
-            <input
-              type="number"
-              className={css.paramInput}
-              min={p.min}
-              max={p.max}
-              step={p.step}
-              value={currentParams[p.key] ?? p.default}
-              onChange={(e) => {
-                const numVal = parseFloat(e.target.value)
-                if (!Number.isNaN(numVal)) {
-                  handleParamChange(p.key, numVal)
-                }
-              }}
-            />
-          </div>
-        ))}
-
-        <div className={css.paramGroup}>
-          <span className={css.paramLabel}>{t('sv.symbolLabel')}</span>
-          <span className={css.symbolValue}>
-            {symbol} {t('sv.intervalDaily')}
-          </span>
-        </div>
-
-        <button
-          type="button"
-          className={css.runBtn}
-          disabled={loading}
-          onClick={handleRunBacktest}
-        >
-          {loading ? t('sv.running') : t('sv.run')}
-        </button>
-      </div>
-
-      {errorMsg && (
-        <div className={css.errorMessage}>
-          {errorMsg}
-        </div>
-      )}
-
-      {/* 3. 回测结果展示区 */}
-      {result ? (
-        <>
-          {/* 8 指标卡 */}
-          <div className={css.metricsGrid}>
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.totalReturn')}</span>
-              <span
-                className={`${css.metricValue} ${result.metrics.totalReturn >= 0 ? css.trendUp : css.trendDown}`}
-              >
-                {formatPercent(result.metrics.totalReturn, true)}
-              </span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.cagr')}</span>
-              <span
-                className={`${css.metricValue} ${result.metrics.cagr >= 0 ? css.trendUp : css.trendDown}`}
-              >
-                {formatPercent(result.metrics.cagr, true)}
-              </span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.maxDrawdown')}</span>
-              <span className={`${css.metricValue} ${css.trendDown}`}>
-                {formatPercent(result.metrics.maxDrawdown)}
-              </span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.sharpe')}</span>
-              <span className={css.metricValue}>{formatNum(result.metrics.sharpe)}</span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.winRate')}</span>
-              <span className={css.metricValue}>{formatPercent(result.metrics.winRate)}</span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.profitFactor')}</span>
-              <span className={css.metricValue}>{formatNum(result.metrics.profitFactor)}</span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.tradeCount')}</span>
-              <span className={css.metricValue}>
-                {result.metrics.tradeCount} {t('sv.metrics.tradeUnit')}
-              </span>
-            </div>
-
-            <div className={css.metricCard}>
-              <span className={css.metricLabel}>{t('sv.metrics.exposure')}</span>
-              <span className={css.metricValue}>{formatPercent(result.metrics.exposure)}</span>
-            </div>
-          </div>
-
-          {/* 权益曲线 */}
-          <div className={css.chartContainer}>
-            <div ref={chartContainerRef} className={css.chartWrapper} />
-          </div>
-
-          {/* 交易明细流水表 */}
-          <div className={css.tableSection}>
-            <div className={css.tableTitle}>
-              {t('sv.trades.title')} ({result.trades.length} {t('sv.metrics.tradeUnit')})
-            </div>
-            <div className={css.tradesTableWrapper}>
-              <table className={css.tradesTable}>
-                <thead>
-                  <tr>
-                    <th>{t('sv.trades.entryTime')}</th>
-                    <th>{t('sv.trades.exitTime')}</th>
-                    <th>{t('sv.trades.entryPrice')}</th>
-                    <th>{t('sv.trades.exitPrice')}</th>
-                    <th>{t('sv.trades.holdingBars')}</th>
-                    <th>{t('sv.trades.netReturn')}</th>
-                    <th>{t('sv.trades.exitReason')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.trades.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className={css.tableEmptyCell}>
-                        {t('sv.trades.empty')}
-                      </td>
-                    </tr>
-                  ) : (
-                    result.trades.map((tr, idx) => (
-                      <tr key={idx}>
-                        <td>{formatDate(tr.entryTime)}</td>
-                        <td>{formatDate(tr.exitTime)}</td>
-                        <td>{fmtPrice(tr.entryPrice)}</td>
-                        <td>{fmtPrice(tr.exitPrice)}</td>
-                        <td>{tr.holdingBars}</td>
-                        <td className={tr.returnPercent >= 0 ? css.trendUp : css.trendDown}>
-                          {formatPercent(tr.returnPercent, true)}
-                        </td>
-                        <td className={css.reasonCell}>{exitReasonText(tr, t)}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      ) : (
+      ) : currentStrategy === null ? (
         <div className={css.emptyState}>
           <div className={css.emptyIcon}>
             <IconStrategy size={36} />
           </div>
-          <div>{t('sv.empty.hint')}</div>
+          <div>{t('sv.horizon.empty')}</div>
         </div>
-      )}
+      ) : (
+        <>
+          {/* 2b-2. 回测范围 + 参数调节 + 运行条 */}
+          <div className={css.configBar}>
+            <div className={css.horizonSelector} role="tablist">
+              <button
+                type="button"
+                className={css.horizonBtn}
+                data-active={scope === 'single' ? 'true' : undefined}
+                onClick={() => setScope('single')}
+              >
+                {t('sv.scope.single')}
+              </button>
+              <button
+                type="button"
+                className={css.horizonBtn}
+                data-active={scope === 'pool' ? 'true' : undefined}
+                onClick={() => setScope('pool')}
+              >
+                {t('sv.scope.pool')}
+              </button>
+            </div>
+
+            {currentStrategy.params.map((p) => (
+              <div key={p.key} className={css.paramGroup}>
+                <label className={css.paramLabel}>{paramLabel(currentStrategy, p, t)}:</label>
+                <input
+                  type="number"
+                  className={css.paramInput}
+                  min={p.min}
+                  max={p.max}
+                  step={p.step}
+                  value={currentParams[p.key] ?? p.default}
+                  onChange={(e) => {
+                    const numVal = parseFloat(e.target.value)
+                    if (!Number.isNaN(numVal)) {
+                      handleParamChange(p.key, numVal)
+                    }
+                  }}
+                />
+              </div>
+            ))}
+
+            <div className={css.paramGroup}>
+              <span className={css.paramLabel}>{t('sv.symbolLabel')}</span>
+              <span className={css.symbolValue}>
+                {scope === 'single'
+                  ? `${symbolName ? `${symbolName} ` : ''}${symbol} ${t('sv.intervalDailyWindow', { bars: BACKTEST_DAILY_BARS })}`
+                  : `${poolDisplayText} ${t('sv.intervalDailyWindow', { bars: BACKTEST_DAILY_BARS })}`}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className={css.runBtn}
+              disabled={loading}
+              onClick={handleRunBacktest}
+            >
+              {loading
+                ? (batchProgress
+                    ? t('sv.pool.progress', { done: batchProgress.done, total: batchProgress.total })
+                    : t('sv.running'))
+                : (scope === 'pool' ? t('sv.runPool') : t('sv.run'))}
+            </button>
+          </div>
+
+          {errorMsg && (
+            <div className={css.errorMessage}>
+              {errorMsg}
+            </div>
+          )}
+
+          {/* 3. 回测结果展示区 */}
+          {scope === 'single' ? (
+            singleResult ? (
+              <>
+                <div className={css.metricsGrid}>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.totalReturn')}</span>
+                    <span className={`${css.metricValue} ${singleResult.backtest.metrics.totalReturn >= 0 ? css.trendUp : css.trendDown}`}>
+                      {formatPercent(singleResult.backtest.metrics.totalReturn, true)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.cagr')}</span>
+                    <span className={`${css.metricValue} ${singleResult.backtest.metrics.cagr >= 0 ? css.trendUp : css.trendDown}`}>
+                      {formatPercent(singleResult.backtest.metrics.cagr, true)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.maxDrawdown')}</span>
+                    <span className={`${css.metricValue} ${css.trendDown}`}>
+                      {formatPercent(singleResult.backtest.metrics.maxDrawdown)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.sharpe')}</span>
+                    <span className={css.metricValue}>{formatNum(singleResult.backtest.metrics.sharpe)}</span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.winRate')}</span>
+                    <span className={css.metricValue}>{formatPercent(singleResult.backtest.metrics.winRate)}</span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.profitFactor')}</span>
+                    <span className={css.metricValue}>{formatNum(singleResult.backtest.metrics.profitFactor)}</span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.tradeCount')}</span>
+                    <span className={css.metricValue}>
+                      {singleResult.backtest.metrics.tradeCount} {t('sv.metrics.tradeUnit')}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.exposure')}</span>
+                    <span className={css.metricValue}>{formatPercent(singleResult.backtest.metrics.exposure)}</span>
+                  </div>
+                </div>
+
+                <div className={css.chartContainer}>
+                  <div ref={chartContainerRef} className={css.chartWrapper} />
+                </div>
+
+                {renderTradesTable(singleResult.trades)}
+              </>
+            ) : (
+              <div className={css.emptyState}>
+                <div className={css.emptyIcon}>
+                  <IconStrategy size={36} />
+                </div>
+                <div>{loading ? t('sv.running') : t('sv.empty.hint')}</div>
+              </div>
+            )
+          ) : (
+            batchResult ? (
+              <>
+                <div className={css.metricsGrid}>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.stocksCovered')}</span>
+                    <span className={css.metricValue}>
+                      {batchResult.stocksCovered} {t('sv.batch.stockUnit')}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.tradeCount')}</span>
+                    <span className={css.metricValue}>
+                      {batchResult.totalTrades} {t('sv.metrics.tradeUnit')}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.openSignals')}</span>
+                    <span className={css.metricValue}>
+                      {batchResult.openCount} {t('sv.metrics.tradeUnit')}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.winRate')}</span>
+                    <span className={css.metricValue}>{formatPercent(batchResult.winRate)}</span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.profitFactor')}</span>
+                    <span className={css.metricValue}>{formatNum(batchResult.profitFactor)}</span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.avgReturn')}</span>
+                    <span className={`${css.metricValue} ${batchResult.avgReturn >= 0 ? css.trendUp : css.trendDown}`}>
+                      {formatPercent(batchResult.avgReturn, true)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.avgMfe')}</span>
+                    <span className={`${css.metricValue} ${css.trendUp}`}>
+                      {formatPercent(batchResult.avgMfe, true)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.avgMae')}</span>
+                    <span className={`${css.metricValue} ${css.trendDown}`}>
+                      {formatPercent(batchResult.avgMae, true)}
+                    </span>
+                  </div>
+                </div>
+
+                {renderTradesTable(batchResult.trades)}
+              </>
+            ) : (
+              <div className={css.emptyState}>
+                <div className={css.emptyIcon}>
+                  <IconStrategy size={36} />
+                </div>
+                <div>
+                  {loading && batchProgress
+                    ? t('sv.pool.progress', { done: batchProgress.done, total: batchProgress.total })
+                    : t('sv.pool.emptyHint')}
+                </div>
+              </div>
+            )
+          )}
         </>
       )}
 
-      {/* 策略编辑器（新建/编辑/覆盖内置；模态覆盖层） */}
       {editor !== null && (
         <StrategyEditor
           t={t}
@@ -703,4 +1254,3 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     </div>
   )
 }
-

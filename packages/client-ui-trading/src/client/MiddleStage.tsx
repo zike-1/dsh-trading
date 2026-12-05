@@ -78,7 +78,10 @@ export function MiddleStage({ t, useSelection, useChart, toggleIndicator, setInd
   const [view, setView] = useState<string>(readStageView)
   const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
   useEffect(() => {
-    if (replayFocus) setView('quote')
+    if (replayFocus) {
+      setView('quote')
+      writeStageView('quote')
+    }
   }, [replayFocus])
 
   const switchView = (next: string): void => {
@@ -115,7 +118,7 @@ export function MiddleStage({ t, useSelection, useChart, toggleIndicator, setInd
           const definition = stageViews.get(view)
           if (definition === undefined) return null
           const View = definition.render
-          return <View t={t} view={view} />
+          return <View t={t} view={view} useSelection={useSelection} />
         })()
       )}
     </div>

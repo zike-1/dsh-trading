@@ -201,9 +201,10 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   const symbol = instrument?.symbol
   const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
   const historyReport = useSyncExternalStore(historicalReportDate.subscribe, historicalReportDate.getSnapshot)
-  const activeReplay = market === 'cn' && replayFocus?.symbol === symbol ? replayFocus : null
+  const expectedReplayMarket = replayFocus?.market ?? 'cn'
+  const activeReplay = market === expectedReplayMarket && replayFocus?.symbol === symbol ? replayFocus : null
   const diagnosisTargetDate = activeReplay
-    ? (activeReplay.target === 'cross' && activeReplay.signal.crossDate ? activeReplay.signal.crossDate : activeReplay.signal.date)
+    ? (activeReplay.diagnosisDate ?? (activeReplay.target === 'cross' && activeReplay.signal.crossDate ? activeReplay.signal.crossDate : activeReplay.signal.date))
     : (market === 'cn' && historyReport ? historyReport : undefined)
   const activeMarket: MarketId = market ?? 'crypto'
 
@@ -981,8 +982,8 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
   const replayChart = useMemo(() => activeReplay && replayBars ? {
     request: activeReplay,
     ...replayBars,
-    signalLabel: t('replay.signalDate'),
-    crossLabel: t('replay.crossDate'),
+    signalLabel: t(activeReplay.signalLabelKey ?? 'replay.signalDate'),
+    crossLabel: t(activeReplay.crossLabelKey ?? 'replay.crossDate'),
   } : undefined, [activeReplay, replayBars, t])
 
   const readoutIndex = hoverIndex ?? (seriesKlines !== null && seriesKlines.length > 0 ? seriesKlines.length - 1 : null)

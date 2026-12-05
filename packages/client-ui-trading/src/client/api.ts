@@ -1584,7 +1584,30 @@ export async function fetchFx(base: HoldingsBaseCurrency): Promise<FxSnapshot | 
  * 视图包不 import 本模块；未安装 shell 时 inject 回调不触发，视图静默不注册
  * （可选依赖语义）。
  */
-export interface TradingBridgeService {
+export interface WatchlistPoolSnapshot {
+  kind: 'group' | 'watchlist'
+  groupName?: string | undefined
+  market?: string | undefined
+  items: Array<{ market: string; symbol: string; name?: string }>
+}
+
+export interface FocusTradeInput {
+  market: string
+  symbol: string
+  name?: string | undefined
+  signalDate?: string | undefined
+  entryDate: string
+  exitDate?: string | undefined
+  target?: 'entry' | 'exit' | undefined
+}
+
+export interface TradingBridgeExtras {
+  getWatchlistPool?: ((preferredMarket?: string) => WatchlistPoolSnapshot) | undefined
+  focusChartOnTrade?: ((input: FocusTradeInput) => void) | undefined
+  selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
+}
+
+export interface TradingBridgeService extends TradingBridgeExtras {
   fetchKlines: typeof fetchKlines
   fetchCustomStrategies: typeof fetchCustomStrategies
   saveCustomStrategy: typeof saveCustomStrategy
@@ -1604,7 +1627,7 @@ export interface TradingBridgeService {
 }
 
 /** 服务装配（shell apply 时以本模块函数 provide，零转发成本）。 */
-export function createTradingBridgeService(): TradingBridgeService {
+export function createTradingBridgeService(extras?: TradingBridgeExtras): TradingBridgeService {
   return {
     fetchKlines,
     fetchCustomStrategies,
@@ -1622,6 +1645,7 @@ export function createTradingBridgeService(): TradingBridgeService {
     fetchFlash,
     fetchSymbols,
     subscribeTradingEvents,
+    ...(extras ?? {}),
   }
 }
 
