@@ -156,12 +156,12 @@ export function clearZtReviewCache(): void {
   reviewCache.clear()
 }
 
-/** 收盘后数据（盘后下载、补当天 K 线）一般在这之后才齐。 */
-const AFTER_CLOSE_MINUTES = 15 * 60 + 30
+/** 收盘后补当天 K 线与技能侧 QUOTE_AFTER (15:05) 对齐：15:05 前算出的缓存到了 15:05 之后立即失效重算。 */
+const AFTER_CLOSE_MINUTES = 15 * 60 + 5
 
 /**
- * 缓存的诊断还能不能用：同一个自然日、且没有跨过收盘（15:30 之前算的，到了 15:30 之后要按收盘数据重算）。
- * 否则早上打开看到的还是昨天收盘算的结论，晚上看到的还是盘中算的。
+ * 缓存的诊断还能不能用：同一个自然日、且没有跨过收盘补线窗口（15:05 之前算的，到了 15:05 之后要按收盘数据重算）。
+ * 否则早上或 15:00-15:04 刚收盘打开看到的旧数据会被锁死在缓存里。
  */
 export function cacheStillFresh(computedAt: number, now: number = Date.now()): boolean {
   const a = new Date(computedAt)
@@ -207,12 +207,14 @@ export interface ZtDiagnosisCardProps {
   /** 工作台里的股票名（技能读不到港股简称时用它）。 */
   name?: string | undefined
   chartDate?: string | undefined
+  /** 历史回放或历史日报指定的目标日期（YYYY-MM-DD）；提供时按该日截断日线做历史复盘诊断。 */
+  targetDate?: string | undefined
   chartBars?: readonly Kline[] | null
   anchor?: HTMLButtonElement | null
   onClose(): void
 }
 
-export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor, onClose }: ZtDiagnosisCardProps) {
+export function ZtDiagnosisCard({ t, symbol, name, chartDate, targetDate, chartBars, anchor, onClose }: ZtDiagnosisCardProps) {
   const [state, setState] = useState<ClientZtReview | null | 'loading'>('loading')
   const [note, setNote] = useState('')
   const [round, setRound] = useState(0)
@@ -288,11 +290,12 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor,
   useEffect(() => {
     let cancelled = false
     setNote('')
-    const key = symbol.toUpperCase() + ':' + (chartDate ?? '')
+    const requestedYmd = !hk && targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate) ? targetDate.replaceAll('-', '') : undefined
+    const key = symbol.toUpperCase() + ':' + (requestedYmd ?? chartDate ?? '')
     const force = forceRef.current
     forceRef.current = false
     const hit = force || hk ? undefined : reviewCache.get(key)
-    const cached = hit !== undefined && cacheStillFresh(hit.at) ? hit : undefined
+    const cached = hit !== undefined && (requestedYmd !== undefined || cacheStillFresh(hit.at)) ? hit : undefined
     if (cached !== undefined) {
       setState(cached.result)
       return () => { cancelled = true }
@@ -318,13 +321,13 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor,
         ...(bars?.length ? { chartSnapshot: { symbol, bars: bars.map(({ openTime, open, high, low, close, volume }) =>
           ({ date: marketLocalDay('Asia/Hong_Kong', openTime), open, high, low, close, volume })) } } : {}),
       } : undefined
-      const result = await runZtReview([symbol], undefined, undefined, input)
+      const result = await runZtReview([symbol], undefined, requestedYmd, input)
       inFlight = false
       if (cancelled) return
       setState(result)
       if (hk) {
         schedule(!!result?.available && result.dailyBar?.state === 'forming')
-      } else if (result?.available && hasDiagnosis(result.items[0])) {
+      } else if (result?.available && hasDiagnosis(result.items[0]) && result.dailyBar?.state !== 'forming') {
         reviewCache.set(key, { result, at: Date.now() })
       } else {
         reviewCache.delete(key)
@@ -339,7 +342,7 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor,
       window.clearTimeout(nextUpdate)
       document.removeEventListener('visibilitychange', resume)
     }
-  }, [symbol, hk, chartDate, hasChart, round])
+  }, [symbol, hk, chartDate, targetDate, hasChart, round])
 
 
   const raw = state !== 'loading' && state !== null && state.available ? state.items[0] : undefined
@@ -363,7 +366,8 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor,
   const view = item?.view
   const previousSells = view ? earlierSells(view) : []
   const rule = view ? holdingCondition(t, view) : ''
-  const historical = !!view?.as_of && !!chartDate && isoDate(view.as_of) < isoDate(chartDate)
+  const targetMode = !hk && !!targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)
+  const historical = !targetMode && !!view?.as_of && !!chartDate && isoDate(view.as_of) < isoDate(chartDate)
   const usable = hasDiagnosis(item)
   const amvBull = amv?.state?.toUpperCase() === 'BULL'
 
@@ -405,6 +409,7 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, chartBars, anchor,
               </span>
             ) : null}
           </div>
+          {targetMode ? <div className={ui.note}>{t('zt.historicalTarget', { date: isoDate(view.as_of || targetDate) })}</div> : null}
           {historical ? <div className={ui.note}>{t('zt.historicalView', { date: isoDate(chartDate) })}</div> : null}
           {item.kept && item.reasons.length > 0 ? (
             <div className={ui.tags}>{item.reasons.map(reason => <span key={reason} className={reasonTagClass(reason)}>{reason}</span>)}</div>

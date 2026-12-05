@@ -108,7 +108,7 @@ export interface TdxFormulaRunnerLike {
 export type ReportGenerationResult =
   | { state: 'generated'; date: string; published: boolean; reason: string }
   | { state: 'skipped'; reason: string }
-export type ReportGenerationState = ReportGenerationResult | { state: 'idle' | 'running' | 'failed' }
+export type ReportGenerationState = ReportGenerationResult | { state: 'idle' | 'running' } | { state: 'failed'; reason?: string }
 
 /** 前向检验结果原样透传（字段见技能 modules/forward_test.py）。 */
 export type ZtForwardTestWire =
@@ -118,9 +118,18 @@ export type ZtForwardTestWire =
 export type ExecLike = (file: string, args: readonly string[], options: { cwd: string; timeout: number; env: NodeJS.ProcessEnv }, stdin?: string) => Promise<string>
 
 const execPromise: ExecLike = (file, args, options, stdin) => new Promise((resolve, reject) => {
-  const child = execFile(file, [...args], { ...options, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
-    if (error) reject(error)
-    else resolve(stdout)
+  const child = execFile(file, [...args], { ...options, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (error, stdout, stderr) => {
+    if (error) {
+      const detail = [stderr, stdout]
+        .flatMap(text => (typeof text === 'string' ? text.split(/\r?\n/) : []))
+        .map(line => line.trim())
+        .filter(Boolean)
+        .at(-1)
+      if (detail && !error.message.includes(detail)) {
+        error.message = `${error.message} (${detail.slice(0, 200)})`
+      }
+      reject(error)
+    } else resolve(stdout)
   })
   if (stdin !== undefined) {
     child.stdin!.on('error', (error: NodeJS.ErrnoException) => {
@@ -262,6 +271,12 @@ export function createZtTdxRunner(options: {
       if (payload.ok !== true) return unavailable(payload)
       const items = Array.isArray(payload.items) ? payload.items as Array<Record<string, unknown>> : []
       const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+      const rawDailyBar = isObject(payload.daily_bar) ? payload.daily_bar : undefined
+      const dailyBar: ZtDailyBar | undefined = rawDailyBar !== undefined
+        && typeof rawDailyBar.date === 'string' && rawDailyBar.date !== ''
+        && (rawDailyBar.state === 'forming' || rawDailyBar.state === 'closed')
+        ? { date: rawDailyBar.date, state: rawDailyBar.state }
+        : undefined
       return {
         ok: true,
         available: true,
@@ -282,6 +297,7 @@ export function createZtTdxRunner(options: {
           .filter(item => item.code !== ''),
         amv: isObject(payload.amv) ? payload.amv : null,
         overlayDate: String(payload.overlay_date ?? ''),
+        ...(dailyBar ? { dailyBar } : {}),
       }
     },
     async forwardTest(reportDir) {

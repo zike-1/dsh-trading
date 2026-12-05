@@ -142,7 +142,7 @@ it('用户能看到三公式净收益、追加的日报和补齐的历史成交�
     })
     await writeFile(filename, JSON.stringify({ ...extension, days: [day, day] }))
     expect((await dispatchBridgeRequest(bridge, 'GET', '/reports/replay', params)).payload).toMatchObject({
-      available: true, replay: { sessions, signals: [{ ...signal, executions: { 2: pending, 3: pending } }] },
+      available: true, replay: { dailyArchiveNotice: 'invalid', sessions, signals: [{ ...signal, executions: { 2: pending, 3: pending } }] },
     })
     const unverified = { ...pending, status: 'quoteMissing', reason: '缺少个股日线，等待补齐', plannedExit: session(251) }
     await writeFile(join(root, 'formula-daily-v2.json'), JSON.stringify({ ...extension, version: 2,

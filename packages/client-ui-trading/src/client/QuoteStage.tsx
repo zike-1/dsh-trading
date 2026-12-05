@@ -67,7 +67,7 @@ import type { AccountBalance, DerivativesData, DerivativesHistory, Order, Orderb
 import { colorModeStore, type ColorMode } from './color-mode.ts'
 import { MARKET_INDICES, getMarketSessionStatus, type MarketIndexDef } from './market-status.ts'
 import { marketLocalDay, MARKET_TIMEZONE } from './market-time.ts'
-import { locateReplayBars, replayChartFocus } from './replay-chart-focus.ts'
+import { historicalReportDate, locateReplayBars, replayChartFocus } from './replay-chart-focus.ts'
 import { restoreFormingBar, withTickerBar, type TickerSnapshot } from './ticker-bar.ts'
 import type { Kline, MarketId, Ticker } from './types.ts'
 import { usePoll } from './usePoll.ts'
@@ -200,7 +200,11 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
     : inferMarketFromSymbol(instrument?.symbol)
   const symbol = instrument?.symbol
   const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
+  const historyReport = useSyncExternalStore(historicalReportDate.subscribe, historicalReportDate.getSnapshot)
   const activeReplay = market === 'cn' && replayFocus?.symbol === symbol ? replayFocus : null
+  const diagnosisTargetDate = activeReplay
+    ? (activeReplay.target === 'cross' && activeReplay.signal.crossDate ? activeReplay.signal.crossDate : activeReplay.signal.date)
+    : (market === 'cn' && historyReport ? historyReport : undefined)
   const activeMarket: MarketId = market ?? 'crypto'
 
   const colorMode = useSyncExternalStore(colorModeStore.subscribe, colorModeStore.getSnapshot)
@@ -1547,7 +1551,7 @@ export function QuoteStage({ t, useSelection, useChart, toggleIndicator, setIndi
             })()}
             {ztCardOpen && (market === 'cn' || market === 'hk') && symbol !== undefined && (
               <ZtDiagnosisCard key={`${market}:${symbol}`} t={t} symbol={market === 'hk' ? normalizeSymbolInput('hk', symbol) : symbol} name={instrument?.name}
-                anchor={diagnosisButton.current} chartDate={diagnosisDate} chartBars={hkChartBars}
+                anchor={diagnosisButton.current} chartDate={diagnosisDate} targetDate={diagnosisTargetDate} chartBars={hkChartBars}
                 onClose={() => { setZtCardOpen(false) }} />
             )}
             {rangeMode && rangeStats !== null && (

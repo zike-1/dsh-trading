@@ -10,7 +10,7 @@ import shared from './tdx-screener-panel.module.css'
 import ui from './zt-ui.module.css'
 import styles from './report-replay.module.css'
 
-type ReplayProps = { t: ReportTranslate; onStock(signal: ReplaySignal, target: ReplayChartTarget): void }
+type ReplayProps = { t: ReportTranslate; onStock(signal: ReplaySignal, target: ReplayChartTarget): void; refreshRound?: number | undefined }
 type ReplayTableProps = ReplayProps & { active: ReplayChartFocus | null }
 type ReplayRow = { signal: ReplaySignal; value: number | null; execution?: ReplayExecution | undefined }
 type Outcome = ReplayRow & { value: number }
@@ -232,6 +232,11 @@ export function ReplayView({ t, onStock, replay, formula = REPLAY_FORMULAS[0] }:
           ].filter(Boolean).join(' ')} />
         </div>}
       </div>
+      {formulaReplay?.dailyArchiveNotice && (
+        <div className={ui.note} role="status">
+          {t(formulaReplay.dailyArchiveNotice === 'mismatch' ? 'replay.dailyArchiveMismatch' : 'replay.dailyArchiveInvalid')}
+        </div>
+      )}
       {formulaReplay?.importedThrough && <div className={styles.archive}>
         <label><input type="checkbox" checked={reportOnly} onChange={e => { setReportOnly(e.target.checked); setDate('') }} />
           {t('replay.reportOnly')}</label>
@@ -318,7 +323,7 @@ export function ReplayView({ t, onStock, replay, formula = REPLAY_FORMULAS[0] }:
   )
 }
 
-function ReplayData({ t, onStock, dataset, formula }: ReplayProps & {
+function ReplayData({ t, onStock, dataset, formula, refreshRound = 0 }: ReplayProps & {
   dataset: 'dividend' | 'formulas'; formula?: ReplayFormula | undefined
 }) {
   const [result, setResult] = useState<DividendReplayResult | FormulaReplayResult | null | undefined>(undefined)
@@ -329,14 +334,14 @@ function ReplayData({ t, onStock, dataset, formula }: ReplayProps & {
       if (!controller.signal.aborted) setResult(value)
     })
     return () => controller.abort()
-  }, [dataset])
+  }, [dataset, refreshRound])
   if (result === undefined) return <div className={ui.empty}>{t('replay.loading')}</div>
   if (result === null) return <div className={ui.note}>{t('report.error')}</div>
   if (!result.available) return <div className={ui.note}>{t(result.reason === 'missing' ? 'replay.missing' : 'replay.invalid')}</div>
   return <ReplayView t={t} onStock={onStock} replay={result.replay} formula={formula} />
 }
 
-export function ReportReplay({ t, onStock }: ReplayProps) {
+export function ReportReplay({ t, onStock, refreshRound }: ReplayProps) {
   const [scope, setScope] = useState<'dividend' | ReplayFormula>('dividend')
   const dataset = scope === 'dividend' ? 'dividend' : 'formulas'
   return <>
@@ -345,6 +350,6 @@ export function ReportReplay({ t, onStock }: ReplayProps) {
       {REPLAY_FORMULAS.map(name => <button key={name} className={shared.segBtn} type="button"
         aria-pressed={scope === name} onClick={() => setScope(name)}>{name}</button>)}
     </div>
-    <ReplayData key={dataset} dataset={dataset} formula={scope === 'dividend' ? undefined : scope} t={t} onStock={onStock} />
+    <ReplayData key={dataset} dataset={dataset} formula={scope === 'dividend' ? undefined : scope} refreshRound={refreshRound} t={t} onStock={onStock} />
   </>
 }

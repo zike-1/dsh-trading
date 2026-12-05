@@ -29,7 +29,7 @@ import {
 import type { MarketLocaleKey } from './contract.ts'
 import { ReportReplay } from './ReportReplay.tsx'
 import { ReportHint } from './ReportHint.tsx'
-import { replayChartFocus, type ReplayChartFocus, type ReplayChartTarget } from './replay-chart-focus.ts'
+import { replayChartFocus, historicalReportDate, type ReplayChartFocus, type ReplayChartTarget } from './replay-chart-focus.ts'
 import type { GoldObservation, ReplaySignal } from '@dshtrading/api'
 import { AmvKline, Bricks, StockHead, addWeekdays, formatPrice, isoDate, pct, reasonTagClass, signClass } from './ZtUi.tsx'
 import { fmtCompact, scaleLocaleOf } from './format.ts'
@@ -146,8 +146,12 @@ function ObservationCard({ t, data, day }: { t: ReportTranslate; data: GoldObser
   )
 }
 
-export function ReportView({ t, report, published, observation }: {
-  t: ReportTranslate; report: ClientReport; published?: string | undefined; observation?: GoldObservation | undefined
+export function ReportView({ t, report, published, observation, observationNotice }: {
+  t: ReportTranslate
+  report: ClientReport
+  published?: string | undefined
+  observation?: GoldObservation | undefined
+  observationNotice?: 'invalid' | undefined
 }) {
   const holdings = report.holdings ?? []
   const picks = report.picks ?? []
@@ -239,7 +243,12 @@ export function ReportView({ t, report, published, observation }: {
         ) : null}
       </Section>
 
-      {observation && <ObservationCard t={t} data={observation} day={report.date} />}
+      {observation ? <ObservationCard t={t} data={observation} day={report.date} />
+        : observationNotice === 'invalid' ? (
+          <Section title={t('observation.title')}>
+            <div className={ui.note} role="status">{t('observation.invalid')}</div>
+          </Section>
+        ) : null}
 
       <Section title={t('report.dividendTitle')} count={t('report.dividendCount', { count: dividend.length, total: report.dividend?.total ?? 0 })} hint={t(dividendTrendFilter ? 'report.dividendTrendLead' : 'report.dividendLead')}>
         {dividend.length === 0 ? <div className={ui.empty}>{t(dividendTrendFilter ? 'report.dividendTrendEmpty' : 'report.dividendEmpty')}</div> : (
@@ -408,6 +417,7 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
   const [report, setReport] = useState<ClientReportDay | null | 'loading' | undefined>(undefined)
   const [forward, setForward] = useState<ClientForwardTestResult | null | 'loading' | undefined>(undefined)
   const [forwardRound, setForwardRound] = useState(0)
+  const [replayRound, setReplayRound] = useState(0)
   const [generation, setGeneration] = useState<ReportGenerationStatus>({ state: 'idle' })
   const [reportRound, setReportRound] = useState(0)
   const generationRequest = useRef<AbortController | null>(null)
@@ -497,11 +507,20 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
     if (tab !== 'forward') return
     const controller = new AbortController()
     setForward('loading')
-    void fetchForwardTest(controller.signal).then((result) => { if (!controller.signal.aborted) setForward(result) })
+    void fetchForwardTest(controller.signal, forwardRound > 0).then((result) => { if (!controller.signal.aborted) setForward(result) })
     return () => { controller.abort() }
   }, [tab, forwardRound])
 
   const dayList = days !== 'loading' && days !== null && days.available ? days.days : []
+  const latestDay = dayList[0]
+  useEffect(() => {
+    if (tab === 'report' && latestDay !== undefined && date !== '' && date !== latestDay) {
+      historicalReportDate.set(date)
+    } else {
+      historicalReportDate.set(null)
+    }
+    return () => { historicalReportDate.set(null) }
+  }, [tab, latestDay, date])
   const index = dayList.indexOf(date)
   const older = index >= 0 && index + 1 < dayList.length ? dayList[index + 1] : undefined
   const newer = index > 0 ? dayList[index - 1] : undefined
@@ -526,12 +545,15 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
           ) : tab === 'report' ? (
             <button type="button" className={shared.ghostBtn} title={t('report.regenerateHint')} disabled={generation.state === 'running'}
               onClick={() => checkGeneration(true)}>{t(generation.state === 'running' ? 'report.generating' : 'report.regenerate')}</button>
+          ) : tab === 'replay' ? (
+            <button type="button" className={shared.ghostBtn} onClick={() => { setReplayRound(value => value + 1) }}>{t('replay.refresh')}</button>
           ) : null}
         </div>
         {tab === 'report' && generation.state !== 'idle' && generation.state !== 'running' && (
           <div className={ui.lead} role="status">{generation.state === 'generated'
             ? t(generation.published ? 'report.regenerated' : 'report.notSynced', { date: generation.date, reason: generation.reason })
-            : generation.state === 'skipped' ? generation.reason : t('report.generateError')}</div>
+            : generation.state === 'skipped' ? generation.reason
+            : generation.reason ? t('report.generateFailedDetail', { reason: generation.reason }) : t('report.generateError')}</div>
         )}
         {tab === 'report' && dayList.length > 0 ? (
           <div className={shared.controls}>
@@ -554,7 +576,8 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
             {report !== undefined && report !== 'loading' && report !== null && !report.available ? <div className={ui.note}>{t('report.unavailable', { reason: report.reason })}</div> : null}
             {report !== undefined && report !== 'loading' && report !== null && report.available ? <ReportView
               t={t} report={report.report} published={published}
-              observation={date === dayList[0] || report.goldObservation?.days.some(row => row.date === date) ? report.goldObservation : undefined} /> : null}
+              observation={date === dayList[0] || report.goldObservation?.days.some(row => row.date === date) ? report.goldObservation : undefined}
+              observationNotice={date === dayList[0] ? report.goldObservationNotice : undefined} /> : null}
           </>
         ) : tab === 'forward' ? (
           <>
@@ -565,7 +588,7 @@ export function ReportPanel({ t, onClose }: ReportPanelProps) {
           </>
         ) : <>
           {replayError ? <div className={ui.note} role="status">{t('replay.chartFailed')}</div> : null}
-          <ReportReplay t={t} onStock={focusSignal} />
+          <ReportReplay t={t} onStock={focusSignal} refreshRound={replayRound} />
         </>}
       </div>
     </div>

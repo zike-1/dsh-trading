@@ -59,7 +59,7 @@ import { TtlCache } from './ttl-cache.ts'
 import { mergeActiveBuyPoints, readActiveBuySnapshots, shanghaiDate, type ActiveBuyWire } from './active-buy.ts'
 import type { TdxFormulaRunnerLike, TdxFormulasWire, TdxSelectWire, ZtForwardTestWire, ZtReviewWire } from './tdx-formula.ts'
 import { ZT_HK_DAILY_LIMIT, ZT_HK_SYMBOL, isZtChartDate, readZtChartSnapshot, ztChartSnapshotFromKlines, ztHkDailyBarState, ztHkSnapshotNeedsClose } from './zt-chart-diagnosis.ts'
-import { listReportDays, readDividendReplay, readFormulaReplay, readReportDay, type ReportDayWire, type ReportDaysWire } from './local-reports.ts'
+import { forwardTestSignature, listReportDays, readDividendReplay, readFormulaReplay, readReportDay, type ReportDayWire, type ReportDaysWire } from './local-reports.ts'
 import { reportDir } from './local-data-config.ts'
 import type { ReportGenerationState } from './tdx-formula.ts'
 
@@ -852,6 +852,7 @@ const KLINE_RUNTIME_FALLBACK_LIMIT = 1
 
 export class TradingBridge {
   private reportGeneration: ReportGenerationState = { state: 'idle' }
+  private forwardTestCache: { signature: string; value: ZtForwardTestWire } | undefined
 
   reportGenerationStatus(): ReportGenerationState { return this.reportGeneration }
 
@@ -859,10 +860,16 @@ export class TradingBridge {
     if (this.reportGeneration.state === 'running') return this.reportGeneration
     const dir = reportDir()
     const runner = this.host.tdxFormula
-    if (!dir || !runner?.regenerateReport) return this.reportGeneration = { state: 'failed' }
+    if (!dir) return this.reportGeneration = { state: 'failed', reason: 'reportDir is not configured' }
+    if (!runner?.regenerateReport) return this.reportGeneration = { state: 'failed', reason: 'tdx formula runner is not mounted' }
     this.reportGeneration = { state: 'running' }
-    void runner.regenerateReport(dir).then(result => { this.reportGeneration = result })
-      .catch(() => { this.reportGeneration = { state: 'failed' } })
+    void runner.regenerateReport(dir).then(result => {
+      this.forwardTestCache = undefined
+      this.reportGeneration = result
+    }).catch((error: unknown) => {
+      const msg = error instanceof Error ? error.message.trim() : String(error).trim()
+      this.reportGeneration = { state: 'failed', ...(msg ? { reason: msg.slice(0, 240) } : {}) }
+    })
     return this.reportGeneration
   }
   private readonly symbolsCache = new TtlCache<SymbolInfoWire[]>(SYMBOLS_CACHE_TTL_MS, SYMBOLS_CACHE_MAX)
@@ -1742,9 +1749,18 @@ export class TradingBridge {
     }
   }
 
-  /** 「报告」页签：前向检验（技能命令行算，随机基准按日期缓存在报告目录下）。 */
-  async ztForwardTest(): Promise<ZtForwardTestWire> {
-    return this.requireTdx().forwardTest(reportDir())
+  /** 「报告」页签：前向检验（技能命令行算，报告目录与交易日历未变时直接命中内存缓存，手动刷新可绕过）。 */
+  async ztForwardTest(refresh = false): Promise<ZtForwardTestWire> {
+    const dir = reportDir()
+    const signature = await forwardTestSignature(dir)
+    if (!refresh && signature !== undefined && this.forwardTestCache?.signature === signature) {
+      return this.forwardTestCache.value
+    }
+    const result = await this.requireTdx().forwardTest(dir)
+    if (result.available && signature !== undefined) {
+      this.forwardTestCache = { signature, value: result }
+    }
+    return result
   }
 
   /** 图表角落的数据新鲜度：本地日线到哪天、活跃市值到哪天。只读本地文件，不接受路径参数。 */
@@ -3044,7 +3060,7 @@ export async function dispatchBridgeRequest(
       case '/reports/replay':
         return readResult(search.get('dataset') === 'formulas' ? await readFormulaReplay() : await readDividendReplay())
       case '/zt/forward-test':
-        return readResult(await bridge.ztForwardTest())
+        return readResult(await bridge.ztForwardTest(search.get('refresh') === '1'))
       case '/float-history':
         return readResult(await readLocalFloatHistory(search.get('symbol') ?? ''))
       case '/markets':

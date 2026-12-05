@@ -11,6 +11,7 @@ import type { MarketLocaleKey } from '../src/client/contract.ts'
 const net = vi.hoisted(() => ({
   review: null as unknown,
   reviewArgs: [] as unknown[],
+  reviewDates: [] as Array<string | undefined>,
   status: null as unknown,
 }))
 
@@ -18,7 +19,11 @@ vi.mock('../src/client/api.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/client/api.ts')>()
   return {
     ...actual,
-    runZtReview: async (codes: readonly string[]) => { net.reviewArgs.push(codes); return net.review as never },
+    runZtReview: async (codes: readonly string[], _source?: string, date?: string) => {
+      net.reviewArgs.push(codes)
+      net.reviewDates.push(date)
+      return net.review as never
+    },
     fetchDataStatus: async () => net.status as never,
   }
 })
@@ -63,6 +68,7 @@ describe('Z哥诊断卡', () => {
   beforeEach(() => {
     net.review = null
     net.reviewArgs = []
+    net.reviewDates = []
     net.status = null
     clearZtReviewCache()
   })
@@ -176,9 +182,24 @@ describe('Z哥诊断卡', () => {
     expect(lines['zt.holdingRule']).toBe('zt.fourthBrick')
   })
 
-  it('缓存跨天、或跨过收盘（15:30）就失效', () => {
+  it('用户从历史回放或历史日报打开诊断时按目标交易日复核并标注日期', async () => {
+    // Given 用户正在查看 2026-06-15 的历史信号日。
+    net.review = { available: true, amv, items: [{ ...item, view: { ...item.view, as_of: '20260615' } }] }
+    // When 打开该标的的 Z 哥诊断。
+    render(<ZtDiagnosisCard t={t} symbol="600795.SH" targetDate="2026-06-15" chartDate="2026-11-04" onClose={() => {}} />)
+    await screen.findByText(/zt\.historicalTarget/)
+    // Then 请求携带 20260615，且显示历史复盘日期说明。
+    expect(net.reviewDates).toEqual(['20260615'])
+    expect(screen.getByText(/zt\.historicalTarget/).textContent).toContain('2026-06-15')
+  })
+
+  it('缓存跨天、或跨过收盘补线窗口（15:05）就失效', () => {
+    // Given 同一交易日不同时点的诊断计算记录。
     const at = (d: number, h: number, m = 0) => new Date(2026, 10, d, h, m).getTime()
+    // When 在盘中、刚收盘（15:02→15:06）与盘后（16:00→20:00）分别检查新鲜度。
+    // Then 15:05 前算出的缓存在 15:05 后失效重算，15:05 后算出的当日有效。
     expect(cacheStillFresh(at(5, 9, 1), at(5, 11, 0))).toBe(true)
+    expect(cacheStillFresh(at(5, 15, 2), at(5, 15, 6))).toBe(false)
     expect(cacheStillFresh(at(5, 9, 1), at(5, 20, 0))).toBe(false)
     expect(cacheStillFresh(at(5, 16, 0), at(5, 20, 0))).toBe(true)
     expect(cacheStillFresh(at(4, 21, 0), at(5, 9, 0))).toBe(false)

@@ -5,7 +5,7 @@ import { REPLAY_FORMULAS, type DividendReplay, type DividendReplayResult, type F
   type FormulaReplayResult, type FormulaReplaySignal, type GoldObservation, type ReplayExecution, type ReplayFill, type ReplayHorizon,
   type ReplaySimulationTerms } from '@dshtrading/api'
 import { dshHomeDir } from '@dshtrading/dsh-home'
-import { reportDir } from './local-data-config.ts'
+import { amvCalendarFile, reportDir } from './local-data-config.ts'
 import { readReportPicksState } from './report-picks.ts'
 
 /**
@@ -20,7 +20,7 @@ export type ReportDaysWire =
   | { available: false; reason: string }
 
 export type ReportDayWire =
-  | { available: true; date: string; report: Record<string, unknown>; goldObservation?: GoldObservation }
+  | { available: true; date: string; report: Record<string, unknown>; goldObservation?: GoldObservation; goldObservationNotice?: 'invalid' }
   | { available: false; reason: string }
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -61,8 +61,14 @@ export async function readReportDay(date: string): Promise<ReportDayWire> {
     if ((await stat(file)).size > MAX_BYTES) return { available: false, reason: `report too large: ${file}` }
     const report = JSON.parse(await readFile(file, 'utf8')) as unknown
     if (typeof report !== 'object' || report === null || Array.isArray(report)) return { available: false, reason: `not a report: ${file}` }
-    const goldObservation = await readGoldObservation(path.dirname(dir))
-    return { available: true, date, report: report as Record<string, unknown>, ...(goldObservation ? { goldObservation } : {}) }
+    const gold = await readGoldObservation(path.dirname(dir))
+    return {
+      available: true,
+      date,
+      report: report as Record<string, unknown>,
+      ...(gold.observation ? { goldObservation: gold.observation } : {}),
+      ...(gold.notice ? { goldObservationNotice: gold.notice } : {}),
+    }
   } catch (error) {
     return { available: false, reason: `cannot read ${file}: ${error instanceof Error ? error.message : String(error)}` }
   }
@@ -155,32 +161,45 @@ function isGoldObservation(value: unknown): value is GoldObservation | LegacyGol
   })
 }
 
-async function readVersionedLedger(dir: string, name: string, maxBytes: number): Promise<unknown> {
+type VersionedLedgerRead =
+  | { state: 'missing' }
+  | { state: 'invalid' }
+  | { state: 'ok'; value: Record<string, unknown> }
+
+async function readVersionedLedger(dir: string, name: string, maxBytes: number): Promise<VersionedLedgerRead> {
   for (const suffix of ['-v2', '']) {
     const file = path.join(dir, 'replay', name + suffix + '.json')
     try {
-      if ((await stat(file)).size > maxBytes) return undefined
+      if ((await stat(file)).size > maxBytes) return { state: 'invalid' }
       const raw: unknown = JSON.parse(await readFile(file, 'utf8'))
-      return isRecord(raw) && raw.version === (suffix ? 2 : 1) ? raw : undefined
+      return isRecord(raw) && raw.version === (suffix ? 2 : 1) ? { state: 'ok', value: raw } : { state: 'invalid' }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { state: 'invalid' }
     }
   }
-  return undefined
+  return { state: 'missing' }
 }
 
-async function readGoldObservation(dir: string): Promise<GoldObservation | undefined> {
+async function readGoldObservation(dir: string): Promise<{ observation?: GoldObservation; notice?: 'invalid' }> {
   try {
-    const value = await readVersionedLedger(dir, 'gold-top1', MAX_BYTES)
-    if (!isGoldObservation(value)) return undefined
-    if (value.version === 2) return value
+    const ledger = await readVersionedLedger(dir, 'gold-top1', MAX_BYTES)
+    if (ledger.state === 'missing') return {}
+    if (ledger.state === 'invalid' || !isGoldObservation(ledger.value)) return { notice: 'invalid' }
+    const value = ledger.value
+    if (value.version === 2) return { observation: value }
     // V1 preserves the frozen cohort but has no fill costs for a full-budget return.
     const waiting = { top: null, all: null, topStatus: null, reason: '等待按整笔预算重新结算' }
     const metric = { days: 0, top: null, all: null, delta: null }
-    return { ...value, version: 2, days: value.days.map(row => ({ ...row, outcomes: { 2: waiting, 3: waiting } })),
-      metrics: { 2: metric, 3: metric } }
+    return {
+      observation: {
+        ...value,
+        version: 2,
+        days: value.days.map(row => ({ ...row, outcomes: { 2: waiting, 3: waiting } })),
+        metrics: { 2: metric, 3: metric },
+      },
+    }
   } catch {
-    return undefined
+    return { notice: 'invalid' }
   }
 }
 
@@ -313,13 +332,17 @@ function isOpenExecution(value: ReplayExecution): boolean {
 
 async function withDailyFormulaReplay(dir: string, base: Buffer, replay: FormulaReplay): Promise<FormulaReplay> {
   if (!replay.simulation?.available) return replay
+  const invalid = (notice: 'mismatch' | 'invalid' = 'invalid'): FormulaReplay => ({ ...replay, dailyArchiveNotice: notice })
   try {
-    const raw = await readVersionedLedger(dir, 'formula-daily', MAX_FORMULA_LEDGER_BYTES)
-    if (!isRecord(raw) || raw.sourceSha256 !== createHash('sha256').update(base).digest('hex') ||
-      !Array.isArray(raw.quoteSessions) || !raw.quoteSessions.every(isDay) ||
-      !Array.isArray(raw.days) || !isRecord(raw.updates)) return replay
+    const ledger = await readVersionedLedger(dir, 'formula-daily', MAX_FORMULA_LEDGER_BYTES)
+    if (ledger.state === 'missing') return replay
+    if (ledger.state === 'invalid') return invalid('invalid')
+    const raw = ledger.value
+    if (raw.sourceSha256 !== createHash('sha256').update(base).digest('hex')) return invalid('mismatch')
+    if (!Array.isArray(raw.quoteSessions) || !raw.quoteSessions.every(isDay) ||
+      !Array.isArray(raw.days) || !isRecord(raw.updates)) return invalid('invalid')
     const marketSessions = [...replay.sessions, ...raw.quoteSessions]
-    if (!marketSessions.every((day, i) => i === 0 || marketSessions[i - 1]! < day)) return replay
+    if (!marketSessions.every((day, i) => i === 0 || marketSessions[i - 1]! < day)) return invalid('invalid')
     const dates = new Set(marketSessions)
     const positions = new Map(marketSessions.map((day, i) => [day, i]))
     const plan = (day: string, advance: number) => {
@@ -329,13 +352,13 @@ async function withDailyFormulaReplay(dir: string, base: Buffer, replay: Formula
     const sessions = [...replay.sessions]
     const daily: FormulaReplaySignal[] = []
     for (const group of raw.days) {
-      if (!isRecord(group) || !isDay(group.date) || group.date <= sessions.at(-1)! || !Array.isArray(group.signals)) return replay
+      if (!isRecord(group) || !isDay(group.date) || group.date <= sessions.at(-1)! || !Array.isArray(group.signals)) return invalid('invalid')
       sessions.push(group.date)
       const codes = new Set<string>()
       for (const row of group.signals) {
         if (!isFormulaSignal(row, true) || row.date !== group.date || codes.has(row.code) || !isRecord(row.executions) ||
           !isExecution(row.executions[2], plan(row.date, 1), plan(row.date, 2), dates) ||
-          !isExecution(row.executions[3], plan(row.date, 1), plan(row.date, 3), dates)) return replay
+          !isExecution(row.executions[3], plan(row.date, 1), plan(row.date, 3), dates)) return invalid('invalid')
         codes.add(row.code)
         daily.push({ ...row, executions: { 2: verifiedExecution(row.executions[2]), 3: verifiedExecution(row.executions[3]) } })
       }
@@ -358,12 +381,12 @@ async function withDailyFormulaReplay(dir: string, base: Buffer, replay: Formula
       }
       return row
     })
-    if (pendingKeys.size !== Object.keys(raw.updates).length || signals.some(signal => signal === null)) return replay
+    if (pendingKeys.size !== Object.keys(raw.updates).length || signals.some(signal => signal === null)) return invalid('invalid')
     const lastArchived = raw.days.length ? sessions.at(-1)! : undefined
     return { ...replay, sessions, signals: [...signals.filter(signal => signal !== null), ...daily],
       ...(lastArchived ? { importedThrough: lastArchived } : {}), quoteThrough: marketSessions.at(-1)! }
   } catch {
-    return replay
+    return invalid('invalid')
   }
 }
 
@@ -380,5 +403,26 @@ export async function readFormulaReplay(): Promise<FormulaReplayResult> {
     return { available: true, replay: await withDailyFormulaReplay(dir, base, replay) }
   } catch (error) {
     return { available: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'invalid' }
+  }
+}
+
+/** 前向检验输入指纹（报告目录文件数、最新报告修改时间、交易日历修改时间）：未变时直接复用计算结果。 */
+export async function forwardTestSignature(dir: string | undefined = reportDir()): Promise<string | undefined> {
+  if (!dir) return undefined
+  try {
+    const reportsPath = path.join(dir, 'data')
+    const names = (await readdir(reportsPath))
+      .filter(name => name.endsWith('.json') && DAY_RE.test(name.slice(0, -5)))
+      .sort()
+    const newest = names.at(-1)
+    const newestMtime = newest ? (await stat(path.join(reportsPath, newest))).mtimeMs : 0
+    const calFile = amvCalendarFile()
+    let calMtime = 0
+    if (calFile) {
+      try { calMtime = (await stat(calFile)).mtimeMs } catch { calMtime = 0 }
+    }
+    return `${dir}|${names.length}|${newest ?? ''}|${newestMtime}|${calMtime}`
+  } catch {
+    return undefined
   }
 }

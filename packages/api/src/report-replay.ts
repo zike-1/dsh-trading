@@ -93,6 +93,7 @@ export interface FormulaReplay {
   checks: Record<ReplayFormula, FormulaReplayCheck>
   importedThrough?: string
   quoteThrough?: string
+  dailyArchiveNotice?: 'mismatch' | 'invalid'
   simulation?: ReplaySimulation
 }
 

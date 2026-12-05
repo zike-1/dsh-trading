@@ -10,6 +10,8 @@ export interface ReplayChartFocus {
 }
 
 export const replayChartFocus = createObservable<ReplayChartFocus | null>(null)
+/** 用户在每日报告页签查看非最新历史日期时的日期（YYYY-MM-DD）；最新日或离开报告页签时为 null。 */
+export const historicalReportDate = createObservable<string | null>(null)
 
 /** Match exact Shanghai trading dates. A missing session never jumps to a neighbour. */
 export function locateReplayBars(bars: readonly { time: number }[], focus: ReplayChartFocus) {

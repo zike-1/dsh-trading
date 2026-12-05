@@ -607,7 +607,8 @@ export async function runZtReview(codes: readonly string[], source?: string, dat
 export type ClientReportDays = { available: true; days: string[]; lastPublished?: string } | { available: false; reason: string }
 
 export type ReportGenerationStatus =
-  | { state: 'idle' | 'running' | 'failed' }
+  | { state: 'idle' | 'running' }
+  | { state: 'failed'; reason?: string }
   | { state: 'generated'; date: string; published: boolean; reason: string }
   | { state: 'skipped'; reason: string }
 
@@ -642,7 +643,7 @@ export interface ClientReport {
 }
 
 export type ClientReportDay =
-  | { available: true; date: string; report: ClientReport; goldObservation?: GoldObservation }
+  | { available: true; date: string; report: ClientReport; goldObservation?: GoldObservation; goldObservationNotice?: 'invalid' }
   | { available: false; reason: string }
 
 export interface ClientForwardGroup {
@@ -699,20 +700,26 @@ export async function fetchFormulaReplay(signal: AbortSignal): Promise<FormulaRe
 /** 一天的报告（桥 GET /reports/day）。请求失败 → null。 */
 export async function fetchReportDay(date: string, signal?: AbortSignal): Promise<ClientReportDay | null> {
   try {
-    const wire = await getJson<{ available?: boolean; date?: string; report?: ClientReport; goldObservation?: GoldObservation; reason?: string }>(
+    const wire = await getJson<{ available?: boolean; date?: string; report?: ClientReport; goldObservation?: GoldObservation; goldObservationNotice?: 'invalid'; reason?: string }>(
       `/dshtrading/api/reports/day?${new URLSearchParams({ date }).toString()}`, signal)
     if (wire.available !== true || wire.report === undefined) return { available: false, reason: wire.reason ?? '' }
-    return { available: true, date: wire.date ?? date, report: wire.report,
-      ...(wire.goldObservation ? { goldObservation: wire.goldObservation } : {}) }
+    return {
+      available: true,
+      date: wire.date ?? date,
+      report: wire.report,
+      ...(wire.goldObservation ? { goldObservation: wire.goldObservation } : {}),
+      ...(wire.goldObservationNotice ? { goldObservationNotice: wire.goldObservationNotice } : {}),
+    }
   } catch {
     return null
   }
 }
 
-/** 前向检验（桥 GET /zt/forward-test，技能命令行算）。请求失败 → null。 */
-export async function fetchForwardTest(signal?: AbortSignal): Promise<ClientForwardTestResult | null> {
+/** 前向检验（桥 GET /zt/forward-test，技能命令行算；refresh=true 绕过服务端缓存重算）。请求失败 → null。 */
+export async function fetchForwardTest(signal?: AbortSignal, refresh = false): Promise<ClientForwardTestResult | null> {
   try {
-    const wire = await getJson<{ available?: boolean; result?: ClientForwardTest; reason?: string }>('/dshtrading/api/zt/forward-test', signal)
+    const url = refresh ? '/dshtrading/api/zt/forward-test?refresh=1' : '/dshtrading/api/zt/forward-test'
+    const wire = await getJson<{ available?: boolean; result?: ClientForwardTest; reason?: string }>(url, signal)
     if (wire.available !== true || wire.result === undefined) return { available: false, reason: wire.reason ?? '' }
     return { available: true, result: wire.result }
   } catch {
