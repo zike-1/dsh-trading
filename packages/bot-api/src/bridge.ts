@@ -1161,15 +1161,22 @@ export class TradingBridge {
       return { symbols: cached }
     }
     try {
-      const list = await service.listInstruments()
-      let symbols: SymbolInfoWire[] = Array.isArray(list) ? list.map(toSymbolInfoWire) : []
-      // 腾讯 A 股连接器的 listInstruments 仅支持按关键词联想，无参调用恒返 []；
-      // 配置了本机通达信时，用本地活跃非 ST 的 A 股名册（按成交额降序）补齐选股全集。
+      let symbols: SymbolInfoWire[] = []
+      try {
+        const list = await service.listInstruments()
+        symbols = Array.isArray(list) ? list.map(toSymbolInfoWire) : []
+      } catch {
+        symbols = []
+      }
+      // 腾讯/东财 A 股连接器无参调用返 []，星耀等未连通时会抛错；
+      // 配置了本机通达信时，统一用本地活跃非 ST 的 A 股名册（按成交额降序）兜底补齐选股全集。
       if (symbols.length === 0 && market === 'cn') {
         const localCn = await readLocalCnSymbols()
         if (localCn.length > 0) symbols = localCn.map(toSymbolInfoWire)
       }
-      this.symbolsCache.set(market, symbols, Date.now())
+      if (symbols.length > 0 || market !== 'cn') {
+        this.symbolsCache.set(market, symbols, Date.now())
+      }
       return { symbols }
     } catch {
       return { symbols: [] }
