@@ -40,6 +40,7 @@ import {
 import { createGuiApprovalSeat, type GuiAgentRegistryLike, type GuiApprovalEventsLike, type GuiApprovalHost, type GuiApprovalSeat } from './gui-approval.ts'
 import { startReportPicksWatcher } from './report-picks.ts'
 import { createZtTdxRunner } from './tdx-formula.ts'
+import { ztSkillDir } from './local-data-config.ts'
 import { attachEventStream } from './sse.ts'
 import { TaskActionError } from './tasks/ledger.ts'
 import { registerTasksTools } from './tasks/tools.ts'
@@ -262,7 +263,7 @@ export function apply(ctx: Context): void {
       // 通达信选股公式（2026-11-04）：经 zettaranc 技能命令行调通达信自己的公式引擎（只读）；
       // 技能目录默认是 DSH home 下 skills/zettaranc-perspective（指向已安装技能的目录联接）。
       tdxFormula: createZtTdxRunner({
-        skillDir: process.env.DSH_ZT_SKILL_DIR ?? path.join(dshHomeDir(), 'skills', 'zettaranc-perspective'),
+        skillDir: ztSkillDir() ?? path.join(dshHomeDir(), 'skills', 'zettaranc-perspective'),
       }),
     })
     const bridge = new TradingBridge(host)

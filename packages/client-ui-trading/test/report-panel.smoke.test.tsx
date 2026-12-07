@@ -124,6 +124,66 @@ describe('ReportPanel', () => {
     await waitFor(() => { expect(screen.queryByText(/report\.unavailable/)).not.toBeNull() })
   })
 
+  it('观察名单仅展示当日未剔除股票中的成交额第一名，今日选股显示各公式选出与留下明细', async () => {
+    // Given 今日报告中 B1选股选出1只被剔除、金砖共振选出28只留下15只，且成交额第1名广汇能源已被剔除、家家悦为留下第1名。
+    net.days = { available: true, days: ['2026-12-07'] }
+    net.day = {
+      available: true,
+      date: '2026-12-07',
+      report: {
+        ...report,
+        date: '2026-12-07',
+        data_date: '20261207',
+        blocks: [
+          { name: 'B1选股', formula: '知行超级B1', known: true, count: 1 },
+          { name: '金砖共振', formula: '金砖共振小4', known: true, count: 28 },
+        ],
+        picks: [{ code: '603708', name: '家家悦', sources: ['金砖共振'], reasons: ['金砖共振选出'] }],
+        dropped: [
+          { code: '603466', name: '风语筑', sources: ['B1选股'], reason: '近5日红砖翻绿' },
+          { code: '600256', name: '广汇能源', sources: ['金砖共振'], reason: 'MACD一票否决' },
+        ],
+      },
+      goldObservation: {
+        version: 2,
+        after: '2026-11-22',
+        start: '2026-12-07',
+        target: 20,
+        quoteThrough: '2026-12-07',
+        closed: false,
+        terms: { engine: 'RQAlpha', version: '6.5.0', budget: 10000, slippageBp: 5, commissionBp: 2.5, minimumCommission: 5 },
+        metrics: { 2: { days: 0, top: null, all: null, delta: null }, 3: { days: 0, top: null, all: null, delta: null } },
+        days: [
+          {
+            date: '2026-12-07',
+            state: 'ranked',
+            candidates: [
+              { code: '600256.SH', name: '广汇能源', reportStatus: 'dropped', amount: 1090056270 },
+              { code: '603708.SH', name: '家家悦', reportStatus: 'kept', amount: 488787852 },
+            ],
+            outcomes: {
+              2: { top: null, all: null, topStatus: null, reason: '' },
+              3: { top: null, all: null, topStatus: null, reason: '' },
+            },
+          },
+        ],
+      },
+    }
+
+    // When 渲染报告面板。
+    const { container } = render(<ReportPanel t={t} onClose={() => {}} />)
+
+    // Then 观察名单卡片只展示留下的家家悦（不展示已剔除的广汇能源），且今日选股顶部显示各公式选出与留下只数。
+    await waitFor(() => {
+      expect(screen.queryByText(/report\.blockSummaryItem .*"name":"B1选股","raw":1,"kept":0/)).not.toBeNull()
+    })
+    expect(screen.queryByText(/report\.blockSummaryItem .*"name":"金砖共振","raw":28,"kept":1/)).not.toBeNull()
+    const obsCard = container.querySelector('[data-dshtrading-gold-observation]')
+    expect(obsCard).not.toBeNull()
+    expect(obsCard!.textContent).toContain('家家悦 603708.SH')
+    expect(obsCard!.textContent).not.toContain('广汇能源')
+  })
+
   it('格式化：收益正负号与交易所后缀', () => {
     expect(pct(1.234)).toBe('+1.23%')
     expect(pct(-0.5)).toBe('-0.50%')

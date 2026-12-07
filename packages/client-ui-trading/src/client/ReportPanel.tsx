@@ -88,9 +88,14 @@ const observationLabels = {
   noSignal: 'observation.noSignal',
 } as const
 
+function keptCandidatesOf(row: GoldObservation['days'][number] | undefined) {
+  return (row?.candidates ?? []).filter(c => c.reportStatus === 'kept')
+}
+
 function ObservationCard({ t, data, day }: { t: ReportTranslate; data: GoldObservation; day?: string | undefined }) {
   const today = data.days.find(row => row.date === day)
-  const first = today?.candidates?.[0]
+  const todayKept = keptCandidatesOf(today)
+  const first = todayKept[0]
   const horizons = [2, 3] as const
   return (
     <Section title={t('observation.title')} count={t('observation.progress', { done: data.days.length, total: data.target })}
@@ -101,12 +106,12 @@ function ObservationCard({ t, data, day }: { t: ReportTranslate; data: GoldObser
             <button type="button" className={shared.ghostBtn} onClick={() => { open(first.code, first.name) }}>{first.name} {first.code}</button>
             <div className={ui.tags}>
               <span className={ui.tag}>{t('observation.amount', { amount: fmtCompact(first.amount, scaleLocaleOf(t)) })}</span>
-              <span className={ui.tag}>{t('observation.candidates', { count: today?.candidates?.length ?? 0 })}</span>
-              {first.reportStatus === 'dropped' ? <span className={ui.tag}>{t('replay.reportDropped')}</span> : null}
+              <span className={ui.tag}>{t('observation.candidates', { count: todayKept.length })}</span>
             </div>
           </>
-        ) : today && today.state !== 'ranked' ? <div className={ui.lead}>{t(observationLabels[today.state])}</div>
-          : data.start === null ? <div className={ui.lead}>{t('observation.wait')}</div> : null}
+        ) : today ? (
+          <div className={ui.lead}>{t(today.state === 'ranked' ? 'observation.noSignal' : observationLabels[today.state])}</div>
+        ) : data.start === null ? <div className={ui.lead}>{t('observation.wait')}</div> : null}
         {data.start !== null && (
           <>
             <table className={ui.table}>
@@ -125,10 +130,10 @@ function ObservationCard({ t, data, day }: { t: ReportTranslate; data: GoldObser
                 <thead><tr><th>{t('replay.signalDate')}</th><th>{t('observation.top')}</th>
                   <th>{t('observation.dailyPair', { h: 2 })}</th><th>{t('observation.dailyPair', { h: 3 })}</th></tr></thead>
                 <tbody>{[...data.days].reverse().map(row => {
-                  const stock = row.candidates?.[0]
+                  const stock = keptCandidatesOf(row)[0]
                   return <tr key={row.date}><td>{row.date}</td><td>{stock
                     ? <button type="button" className={shared.ghostBtn} onClick={() => { open(stock.code, stock.name) }}>{stock.name}</button>
-                    : row.state === 'ranked' ? '—' : t(observationLabels[row.state])}</td>
+                    : t(row.state === 'ranked' ? 'observation.noSignal' : observationLabels[row.state])}</td>
                     {horizons.map(h => {
                       const x = row.outcomes[h]
                       const hint = x.topStatus === 'buyRejected' ? t('observation.cash', { reason: x.reason }) : x.reason
@@ -219,6 +224,17 @@ export function ReportView({ t, report, published, observation, observationNotic
 
       <Section title={t('report.picksTitle')} count={unpublished ? undefined : t('report.countStocks', { count: picks.length })}
         hint={[t('report.picksLead'), report.rules?.exclude ? t('report.rules', { rules: report.rules.exclude }) : '', t('report.disclaimer')].filter(Boolean).join('\n')}>
+        {!unpublished && (report.blocks?.length ?? 0) > 0 ? (() => {
+          const summary = (report.blocks ?? [])
+            .filter(b => b.known !== false && typeof b.name === 'string' && b.name !== '')
+            .map((b) => {
+              const rawCount = b.count ?? 0
+              const keptCount = picks.filter(p => (p.sources ?? []).includes(b.name)).length
+              return t('report.blockSummaryItem', { name: b.name, raw: rawCount, kept: keptCount })
+            })
+            .join(' · ')
+          return summary !== '' ? <p className={ui.lead}>{summary}</p> : null
+        })() : null}
         {unpublished ? <div className={ui.note}>{t('report.unpublished')}</div> : picks.length === 0 ? <div className={ui.empty}>{t('report.empty')}</div> : (
           <div className={ui.cards}>
             {picks.map(item => (

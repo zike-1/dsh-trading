@@ -19,6 +19,7 @@ export interface LocalDataConfig {
   tdxDir?: string
   zhinanzhenDataDir?: string
   reportDir?: string
+  ztSkillDir?: string
 }
 
 let cache: { file: string; mtimeMs: number; config: LocalDataConfig } | undefined
@@ -43,6 +44,7 @@ export function readLocalDataConfig(file: string = localDataConfigFile()): Local
       ...(typeof raw.tdxDir === 'string' && raw.tdxDir.trim() ? { tdxDir: raw.tdxDir.trim() } : {}),
       ...(typeof raw.zhinanzhenDataDir === 'string' && raw.zhinanzhenDataDir.trim() ? { zhinanzhenDataDir: raw.zhinanzhenDataDir.trim() } : {}),
       ...(typeof raw.reportDir === 'string' && raw.reportDir.trim() ? { reportDir: raw.reportDir.trim() } : {}),
+      ...(typeof raw.ztSkillDir === 'string' && raw.ztSkillDir.trim() ? { ztSkillDir: raw.ztSkillDir.trim() } : {}),
     }
   } catch {
     config = {}
@@ -71,6 +73,11 @@ export function amvFile(): string | undefined {
 /** zettaranc 每日报告目录：DSH_TRADING_REPORT_DIR > local-data.json reportDir。 */
 export function reportDir(): string | undefined {
   return process.env.DSH_TRADING_REPORT_DIR ?? readLocalDataConfig().reportDir
+}
+
+/** zettaranc 技能目录：DSH_ZT_SKILL_DIR > local-data.json ztSkillDir。 */
+export function ztSkillDir(): string | undefined {
+  return process.env.DSH_ZT_SKILL_DIR ?? readLocalDataConfig().ztSkillDir
 }
 
 /** 活跃市值用的交易日历（上证指数日线）。 */

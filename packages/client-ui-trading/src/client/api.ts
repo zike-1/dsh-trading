@@ -636,6 +636,7 @@ export interface ClientReport {
   } | null
   amv_behind?: boolean
   holdings?: Array<ClientZtStockView & { code: string; name?: string; sells_today?: string[] }>
+  blocks?: Array<{ name: string; formula?: string; known?: boolean; count?: number }>
   picks?: Array<ClientZtStockView & { code: string; name?: string; sources?: string[]; reasons?: string[] }>
   dropped?: Array<{ code: string; name?: string; sources?: string[]; reason?: string }>
   dividend?: { total?: number; failed?: number; white_above_yellow?: boolean; b1?: Array<ClientZtStockView & { code: string; name?: string }> } | null

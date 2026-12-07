@@ -765,6 +765,7 @@ export type MarketLocaleKey =
   | 'report.earlierSells'
   | 'report.picksTitle'
   | 'observation.title'
+  | 'report.blockSummaryItem'
   | 'observation.progress'
   | 'observation.method'
   | 'observation.amount'

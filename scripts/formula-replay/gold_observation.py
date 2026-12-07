@@ -29,15 +29,16 @@ def captured_cohort(group):
         if datetime.fromisoformat(captured["capturedAt"]).date().isoformat() != stamp:
             return None
         amounts = captured["amounts"]
-        candidates = [dict(code=row["code"], name=row["name"], reportStatus=row["reportStatus"])
-                      for row in group["signals"] if FORMULA in row["formulas"]]
-        if set(amounts) != {row["code"].split(".")[0] for row in candidates}:
+        raw_candidates = [dict(code=row["code"], name=row["name"], reportStatus=row["reportStatus"])
+                          for row in group["signals"] if FORMULA in row["formulas"]]
+        if set(amounts) != {row["code"].split(".")[0] for row in raw_candidates}:
             return None
-        for row in candidates:
+        for row in raw_candidates:
             amount = amounts[row["code"].split(".")[0]]
             if not isinstance(amount, (int, float)) or not isfinite(amount) or amount <= 0:
                 return None
             row["amount"] = amount
+        candidates = [row for row in raw_candidates if row["reportStatus"] == "kept"]
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
     return sorted(candidates, key=lambda row: (-row["amount"], row["code"]))
