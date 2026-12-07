@@ -27,6 +27,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import type { FoldStore } from './fold-store.ts'
 import type { RightbarStore } from './rightbar-store.ts'
 import { holdingsPanelStore, setHoldingsPanelOpen } from './holdings-store.ts'
+import { screenerPanelStore, setScreenerPanelOpen } from './screener-results-store.ts'
 import { IconClock, IconFlash, IconFolder, IconFoldPanel, IconFunnel, IconReport, IconGlobe, IconNewSession, IconPrediction, IconWallet } from './icons.tsx'
 import { ScheduledTasksPanel } from './ScheduledTasksPanel.tsx'
 import { HoldingsPanel } from './HoldingsPanel.tsx'
@@ -68,8 +69,8 @@ export function SessionRail({ t, useFolded, useRightbar, startNewSession, toggle
   // 预测市场页签（功能页签 6 号，2026-10-11）：Polymarket FOMC 决议档位隐含概率；
   // 与其余页签互斥（六者同容器二选一）。
   const [predictionOpen, setPredictionOpen] = useState(false)
-  // 选股页签（功能页签 7 号，2026-11-04）：通达信自己的公式引擎选股；与其余页签互斥。
-  const [screenerOpen, setScreenerOpen] = useState(false)
+  // 选股页签（功能页签 7 号，2026-11-04）：共享 store 驱动，中栏策略点「看K线」可跨树自动展开。
+  const screenerOpen = useSyncExternalStore(screenerPanelStore.subscribe, screenerPanelStore.getSnapshot)
   // 报告页签（功能页签 8 号，2026-11-04）：zettaranc 每日报告与前向检验；与其余页签互斥。
   // 2026-11-08 用户要求：进来默认显示报告（而不是会话列）；DSH 桌面端内置浏览器每次重启都清空
   // 页面存储，所以做成默认值而不是记忆。打开其它页签照旧互斥收起它。
@@ -126,47 +127,51 @@ export function SessionRail({ t, useFolded, useRightbar, startNewSession, toggle
   // 互斥联动（六页签共用同一容器）：资产面板打开（含 QuoteStage 下单成功
   // 的跨树联动）→ 收定时任务/快讯/宏观/预测市场并收起宿主右侧栏。
   useEffect(() => {
-    if (holdingsOpen) { setTasksOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (holdingsOpen) { setTasksOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }, [holdingsOpen])
+
+  useEffect(() => {
+    if (screenerOpen) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setReportOpen(false); collapseRightbar() }
+  }, [screenerOpen])
 
   // 宿主右侧栏展开（含宿主侧打开，如对话内文件链接）→ 收定时任务/资产/快讯/宏观/预测市场。
   useEffect(() => {
-    if (filesOpen) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false) }
+    if (filesOpen) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false) }
   }, [filesOpen])
 
   const toggleTasks = (next: boolean): void => {
     setTasksOpen(next)
-    if (next) { setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (next) { setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   const toggleFlash = (next: boolean): void => {
     setFlashOpen(next)
-    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   const toggleMacro = (next: boolean): void => {
     setMacroOpen(next)
-    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   const togglePrediction = (next: boolean): void => {
     setPredictionOpen(next)
-    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   const toggleScreener = (next: boolean): void => {
-    setScreenerOpen(next)
+    setScreenerPanelOpen(next)
     if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   const toggleReport = (next: boolean): void => {
     setReportOpen(next)
-    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); collapseRightbar() }
+    if (next) { setTasksOpen(false); setHoldingsPanelOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); collapseRightbar() }
   }
 
   const toggleHoldings = (next: boolean): void => {
     setHoldingsPanelOpen(next)
-    if (next) { setTasksOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerOpen(false); setReportOpen(false); collapseRightbar() }
+    if (next) { setTasksOpen(false); setFlashOpen(false); setMacroOpen(false); setPredictionOpen(false); setScreenerPanelOpen(false); setReportOpen(false); collapseRightbar() }
   }
 
   /**
@@ -180,7 +185,7 @@ export function SessionRail({ t, useFolded, useRightbar, startNewSession, toggle
     setFlashOpen(false)
     setMacroOpen(false)
     setPredictionOpen(false)
-    setScreenerOpen(false)
+    setScreenerPanelOpen(false)
     setReportOpen(false)
     setHoldingsPanelOpen(false)
     collapseRightbar()
@@ -334,7 +339,7 @@ export function SessionRail({ t, useFolded, useRightbar, startNewSession, toggle
       {screenerOpen && (
         <TdxScreenerPanel
           t={t}
-          onClose={() => { setScreenerOpen(false) }}
+          onClose={() => { setScreenerPanelOpen(false) }}
         />
       )}
       {reportOpen && (

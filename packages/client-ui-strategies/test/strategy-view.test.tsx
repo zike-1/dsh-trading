@@ -138,8 +138,8 @@ describe('策略回测过往交易详情与A股联动', () => {
     })
   })
 
-  it('用户切换到选股策略时默认按沪深主板过滤A股名册且命中行支持点击跳回K线图', async () => {
-    // Given 本地名册同时含沪市主板 600519.SH 与创业板 300750.SZ，且股价持续走高满足均线多头排列。
+  it('用户切换到选股策略时默认按沪深主板过滤A股名册，点击看K线同步右侧面板，且切回策略页无需重新选股', async () => {
+    // Given 本地名册同时含沪市主板 600519.SH、002242.SZ 与创业板 300750.SZ，且股价持续走高满足均线多头排列。
     localStorage.clear()
     const dayMs = 86_400_000
     const start = Date.parse('2026-03-01T01:30:00Z')
@@ -153,13 +153,15 @@ describe('策略回测过往交易详情与A股联动', () => {
     }))
     const fetchKlines = vi.fn().mockResolvedValue(bullBars)
     const fetchSymbols = vi.fn().mockResolvedValue([
+      { symbol: '002242.SZ', name: '九阳股份' },
       { symbol: '600519.SH', name: '贵州茅台' },
       { symbol: '300750.SZ', name: '宁德时代' },
     ])
     const focusChartOnTrade = vi.fn()
+    const publishStrategyResults = vi.fn()
 
     // When 用户切到选股策略并点击运行选股。
-    const { getByText, queryByText } = render(
+    const firstMount = render(
       <StrategyView
         t={t}
         useSelection={(sel) => sel({ instrument: { market: 'cn', symbol: '600519.SH', name: '贵州茅台' } })}
@@ -169,22 +171,61 @@ describe('策略回测过往交易详情与A股联动', () => {
           fetchSymbols,
           subscribeTradingEvents: () => () => {},
           focusChartOnTrade,
+          publishStrategyResults,
         }}
       />,
     )
-    fireEvent.click(getByText('选股策略'))
-    fireEvent.click(getByText('运行选股'))
+    fireEvent.click(firstMount.getByText('选股策略'))
+    fireEvent.click(firstMount.getByText('运行选股'))
 
-    // Then 仅扫描沪深主板 600519.SH（剔除 300750.SZ），且点击看K线可跳回日线图定位。
+    // Then 仅扫描沪深主板（剔除 300750.SZ），点击看K线同时把完整选股列表推送到右侧面板并自动展开。
     await waitFor(() => {
-      expect(getByText('贵州茅台')).toBeTruthy()
+      expect(firstMount.getByText('贵州茅台')).toBeTruthy()
+      expect(firstMount.getByText('九阳股份')).toBeTruthy()
     })
-    expect(queryByText('宁德时代')).toBeNull()
-    fireEvent.click(getByText('看K线'))
+    expect(firstMount.queryByText('宁德时代')).toBeNull()
+    const jumpButtons = firstMount.getAllByText('看K线')
+    fireEvent.click(jumpButtons[0]!)
+    expect(publishStrategyResults).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: 'screener',
+        items: expect.arrayContaining([
+          expect.objectContaining({ symbol: '002242.SZ', name: '九阳股份' }),
+          expect.objectContaining({ symbol: '600519.SH', name: '贵州茅台' }),
+        ]),
+      }),
+      { openPanel: true, activeKey: '002242.SZ' },
+    )
     expect(focusChartOnTrade).toHaveBeenCalledWith(expect.objectContaining({
       market: 'cn',
-      symbol: '600519.SH',
-      name: '贵州茅台',
+      symbol: '002242.SZ',
+      name: '九阳股份',
     }))
+
+    // When 模拟切去中栏「行情」看图卸载 StrategyView，再重新点开「策略」页。
+    firstMount.unmount()
+    fetchSymbols.mockClear()
+    fetchKlines.mockClear()
+
+    const remount = render(
+      <StrategyView
+        t={t}
+        useSelection={(sel) => sel({ instrument: { market: 'cn', symbol: '002242.SZ', name: '九阳股份' } })}
+        bridge={{
+          fetchKlines,
+          fetchCustomStrategies: async () => [],
+          fetchSymbols,
+          subscribeTradingEvents: () => () => {},
+          focusChartOnTrade,
+          publishStrategyResults,
+        }}
+      />,
+    )
+
+    // Then 直接恢复上次选股策略页及已选出的九阳股份与贵州茅台，不重新发起任何名册或 K 线扫描请求。
+    expect(remount.getByText('九阳股份')).toBeTruthy()
+    expect(remount.getByText('贵州茅台')).toBeTruthy()
+    expect(fetchSymbols).not.toHaveBeenCalled()
+    expect(fetchKlines).not.toHaveBeenCalled()
   })
 })

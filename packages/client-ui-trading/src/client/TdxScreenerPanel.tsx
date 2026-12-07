@@ -15,7 +15,7 @@
  * - 存为分组：写进「通达信·公式名」分组（已存在就追加），复核完成时只存留下的；
  *   不碰报告管理的「今日选股」。
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   addHostWatchlistGroupMember,
   createHostWatchlistGroup,
@@ -31,6 +31,16 @@ import {
   type ClientZtReviewItem,
 } from './api.ts'
 import type { MarketLocaleKey } from './contract.ts'
+import type { MarketId } from './types.ts'
+import {
+  invokeStrategyItemSelect,
+  requestStageView,
+  screenerPanelTabStore,
+  setActiveStrategyResultKey,
+  setScreenerPanelTab,
+  strategyResultsStore,
+  type StrategyRightPanelItem,
+} from './screener-results-store.ts'
 import css from './tdx-screener-panel.module.css'
 
 export type TdxScreenerTranslate = (key: MarketLocaleKey, params?: Record<string, unknown>) => string
@@ -96,8 +106,12 @@ export function reviewedPicks(picks: readonly ClientTdxPick[], review: ClientZtR
 }
 
 /** 存为分组：同名分组已存在就追加成员，不报重复。返回分组名；失败 = null。 */
-export async function savePicksToGroup(formula: string, picks: readonly { code: string; name: string }[]): Promise<string | null> {
-  const name = `${GROUP_PREFIX}${formula}`
+export async function savePicksToGroup(
+  formula: string,
+  picks: readonly { code: string; name: string }[],
+  prefix: string = GROUP_PREFIX,
+): Promise<string | null> {
+  const name = `${prefix}${formula}`
   const created = await createHostWatchlistGroup(name)
   let id = created.ok ? created.group.id : undefined
   if (!created.ok && created.reason === 'duplicate') {
@@ -113,16 +127,24 @@ export async function savePicksToGroup(formula: string, picks: readonly { code: 
 }
 
 export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
+  const strategyResults = useSyncExternalStore(strategyResultsStore.subscribe, strategyResultsStore.getSnapshot)
+  const tabPref = useSyncExternalStore(screenerPanelTabStore.subscribe, screenerPanelTabStore.getSnapshot)
+  const activeTab: 'strategy' | 'tdx' = strategyResults !== null && tabPref === 'strategy' ? 'strategy' : 'tdx'
+
   const [formulas, setFormulas] = useState<ClientTdxFormulas | null | 'loading'>('loading')
+  const [formulasRequested, setFormulasRequested] = useState(false)
   const [formula, setFormula] = useState('')
   const [mainOnly, setMainOnly] = useState(true)
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<ClientTdxSelect | null | undefined>(undefined)
   const [review, setReview] = useState<ClientZtReview | null | 'loading' | undefined>(undefined)
   const [saveNote, setSaveNote] = useState('')
+  const [strategySaveNote, setStrategySaveNote] = useState('')
   const currentRound = useRef<AbortController | null>(null)
+  const activeItemRef = useRef<HTMLButtonElement | null>(null)
 
   const loadFormulas = async (): Promise<void> => {
+    setFormulasRequested(true)
     setFormulas('loading')
     const list = await fetchTdxFormulas()
     setFormulas(list)
@@ -131,8 +153,22 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
     }
   }
 
-  useEffect(() => { void loadFormulas() }, [])
+  useEffect(() => {
+    if (activeTab === 'tdx' && !formulasRequested) {
+      void loadFormulas()
+    }
+  }, [activeTab, formulasRequested])
   useEffect(() => () => currentRound.current?.abort(), [])
+
+  useEffect(() => {
+    if (activeTab === 'strategy') {
+      activeItemRef.current?.scrollIntoView?.({ block: 'nearest' })
+    }
+  }, [activeTab, strategyResults?.activeKey])
+
+  useEffect(() => {
+    setStrategySaveNote('')
+  }, [strategyResults?.title, strategyResults?.items.length])
 
   const run = async (): Promise<void> => {
     if (formula === '' || running) return
@@ -177,6 +213,53 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
 
   const unavailableReason = formulas !== 'loading' && formulas !== null && !formulas.available ? formulas.reason : null
 
+  const strategyItems = strategyResults?.items ?? []
+  const activeStrategyIndex = useMemo(() => {
+    if (!strategyResults || strategyItems.length === 0) return -1
+    const idx = strategyItems.findIndex(it => it.key === strategyResults.activeKey)
+    return idx >= 0 ? idx : 0
+  }, [strategyResults, strategyItems])
+
+  const selectStrategyItem = (item: StrategyRightPanelItem): void => {
+    if (!strategyResults) return
+    setActiveStrategyResultKey(item.key)
+    if (!invokeStrategyItemSelect(item, strategyResults.kind)) {
+      requestStageView('quote')
+      void putHostSelection({
+        market: (item.market || 'cn') as MarketId,
+        symbol: item.symbol,
+        ...(item.name ? { name: item.name } : {}),
+      })
+    }
+  }
+
+  const stepStrategyItem = (delta: -1 | 1): void => {
+    if (strategyItems.length === 0) return
+    const cur = activeStrategyIndex >= 0 ? activeStrategyIndex : 0
+    const nextIdx = Math.min(strategyItems.length - 1, Math.max(0, cur + delta))
+    const target = strategyItems[nextIdx]
+    if (target) selectStrategyItem(target)
+  }
+
+  const uniqueCnStrategyPicks = useMemo(() => {
+    if (!strategyResults) return []
+    const seen = new Set<string>()
+    const out: Array<{ code: string; name: string }> = []
+    for (const it of strategyResults.items) {
+      if (it.market === 'cn' && !seen.has(it.symbol)) {
+        seen.add(it.symbol)
+        out.push({ code: it.symbol, name: it.name ?? '' })
+      }
+    }
+    return out
+  }, [strategyResults])
+
+  const saveStrategyGroup = async (): Promise<void> => {
+    if (!strategyResults || uniqueCnStrategyPicks.length === 0) return
+    const savedName = await savePicksToGroup(strategyResults.groupName, uniqueCnStrategyPicks, '')
+    setStrategySaveNote(savedName === null ? t('screener.saveFailed') : t('screener.saved', { name: savedName, count: uniqueCnStrategyPicks.length }))
+  }
+
   return (
     <div className={css.panel} data-dshtrading-screener-panel="" role="panel" aria-label={t('stage.screener')}>
       <header className={css.head}>
@@ -185,6 +268,115 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
         <button type="button" className={css.closeBtn} aria-label={t('flash.close')} title={t('flash.close')} onClick={onClose}>×</button>
       </header>
       <div className={css.body}>
+        {strategyResults !== null ? (
+          <div className={css.controls}>
+            <div className={css.seg} role="group" aria-label={t('stage.screener')}>
+              <button
+                type="button"
+                className={css.segBtn}
+                aria-pressed={activeTab === 'strategy'}
+                onClick={() => { setScreenerPanelTab('strategy') }}
+              >
+                {t('screener.tabStrategy', { count: strategyItems.length })}
+              </button>
+              <button
+                type="button"
+                className={css.segBtn}
+                aria-pressed={activeTab === 'tdx'}
+                onClick={() => { setScreenerPanelTab('tdx') }}
+              >
+                {t('screener.tabTdx')}
+              </button>
+            </div>
+            <span className={css.spacer} />
+            {activeTab === 'strategy' ? (
+              <button
+                type="button"
+                className={css.ghostBtn}
+                onClick={() => { requestStageView('strategy') }}
+              >
+                {t('screener.backToStrategy')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {activeTab === 'strategy' && strategyResults !== null ? (
+          <>
+            <div className={css.summaryRow}>
+              <span className={css.summary}>
+                {t('screener.strategySummary', { title: strategyResults.title, count: strategyItems.length })}
+              </span>
+              <span className={css.spacer} />
+              {uniqueCnStrategyPicks.length > 0 ? (
+                <button type="button" className={css.ghostBtn} onClick={() => { void saveStrategyGroup() }}>
+                  {t('screener.saveGroup')}
+                </button>
+              ) : null}
+            </div>
+            {strategyItems.length > 1 ? (
+              <div className={css.navRow}>
+                <button
+                  type="button"
+                  className={css.ghostBtn}
+                  disabled={activeStrategyIndex <= 0}
+                  onClick={() => { stepStrategyItem(-1) }}
+                >
+                  {t('screener.prevItem')}
+                </button>
+                <button
+                  type="button"
+                  className={css.ghostBtn}
+                  disabled={activeStrategyIndex < 0 || activeStrategyIndex >= strategyItems.length - 1}
+                  onClick={() => { stepStrategyItem(1) }}
+                >
+                  {t('screener.nextItem')}
+                </button>
+                <span className={css.hint}>
+                  {activeStrategyIndex >= 0 ? `${activeStrategyIndex + 1} / ${strategyItems.length}` : ''}
+                </span>
+              </div>
+            ) : null}
+            {strategySaveNote !== '' ? <p className={css.note}>{strategySaveNote}</p> : null}
+            {strategyItems.length === 0 ? (
+              <p className={css.empty}>{t('screener.empty')}</p>
+            ) : (
+              <>
+                <p className={css.hint}>{t('screener.openHint')}</p>
+                <ul className={css.list}>
+                  {strategyItems.map((item, idx) => {
+                    const isActive = idx === activeStrategyIndex
+                    const badgeClass = item.badgeTone === 'up'
+                      ? css.badgeUp
+                      : item.badgeTone === 'down'
+                        ? css.badgeDown
+                        : css.badgeNeutral
+                    return (
+                      <li key={item.key}>
+                        <button
+                          ref={isActive ? activeItemRef : undefined}
+                          type="button"
+                          className={css.row}
+                          data-active={isActive ? 'true' : undefined}
+                          onClick={() => { selectStrategyItem(item) }}
+                        >
+                          <span className={css.rowMain}>
+                            <span className={css.name}>{item.name ?? item.symbol}</span>
+                            {item.name ? <span className={css.code}>{item.symbol}</span> : null}
+                            {item.badge ? <span className={badgeClass}>{item.badge}</span> : null}
+                          </span>
+                          {item.subtitle ? <span className={css.subtitle}>{item.subtitle}</span> : null}
+                          <span className={css.reason}>{item.reason}</span>
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </>
+            )}
+          </>
+        ) : (
+          <>
         <p className={css.hint}>{t('screener.hint')}</p>
         {formulas === 'loading' ? <p className={css.empty}>{t('screener.loading')}</p> : null}
         {formulas === null ? <p className={css.error}>{t('screener.error')}</p> : null}
@@ -282,6 +474,8 @@ export function TdxScreenerPanel({ t, onClose }: TdxScreenerPanelProps) {
             )}
           </>
         ) : null}
+          </>
+        )}
       </div>
     </div>
   )

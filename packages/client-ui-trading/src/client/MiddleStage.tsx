@@ -20,6 +20,7 @@ import type { IndicatorMarketScope } from '@dshtrading/indicators'
 import type { MarketId } from './types.ts'
 import type { GuiApprovalContextProps } from './gui-approval.ts'
 import { replayChartFocus } from './replay-chart-focus.ts'
+import { stageViewRequestStore } from './screener-results-store.ts'
 import css from './stage.module.css'
 
 /** 插件视图的注册 definition 形状（quote 由 shell 内建，不走此面）。 */
@@ -77,12 +78,20 @@ export function MiddleStage({ t, useSelection, useChart, toggleIndicator, setInd
   useSyncExternalStore(stageViews.subscribe, stageViews.getVersion)
   const [view, setView] = useState<string>(readStageView)
   const replayFocus = useSyncExternalStore(replayChartFocus.subscribe, replayChartFocus.getSnapshot)
+  const stageReq = useSyncExternalStore(stageViewRequestStore.subscribe, stageViewRequestStore.getSnapshot)
   useEffect(() => {
     if (replayFocus) {
       setView('quote')
       writeStageView('quote')
     }
   }, [replayFocus])
+  useEffect(() => {
+    if (stageReq && isRegisteredView(stageReq.view)) {
+      if (stageReq.view !== 'quote' && replayChartFocus.getSnapshot()) replayChartFocus.set(null)
+      setView(stageReq.view)
+      writeStageView(stageReq.view)
+    }
+  }, [stageReq])
 
   const switchView = (next: string): void => {
     if (next !== 'quote' && replayChartFocus.getSnapshot()) replayChartFocus.set(null)

@@ -29,7 +29,7 @@ import { createChartStateStore } from './chart-state.ts'
 import { indicators, unmarkCustomIndicator } from './indicator-registry.ts'
 import { customIndicatorLoader } from './indicator-load.ts'
 import { stageViews } from './stage-views.ts'
-import { createTradingBridgeService } from './api.ts'
+import { createTradingBridgeService, type FocusTradeInput } from './api.ts'
 import { OrderCard, WatchlistChipCard } from './toolview.tsx'
 import { MarketDock } from './MarketDock.tsx'
 import { QuotePane } from './QuotePane.tsx'
@@ -40,6 +40,7 @@ import { foldStore, marketFoldStore } from './fold-store.ts'
 import { rightbarStore } from './rightbar-store.ts'
 import { deleteCustomIndicator, putHostSelection, subscribeTradingBridgeReady, subscribeTradingEvents } from './api.ts'
 import { replayChartFocus, type ReplayChartFocus } from './replay-chart-focus.ts'
+import { publishStrategyResults, registerStrategyItemSelectHandler, requestStageView } from './screener-results-store.ts'
 import { wireHostWatchlistSync } from './host-watchlist-sync.ts'
 import { wireHostChartSync } from './host-chart-sync.ts'
 import './tokens.css'
@@ -180,6 +181,57 @@ export function apply(ctx: ClientContext): void {
   // provide 由插件 fiber 持有（tradingIndicators 同款），插件卸载服务随之注销。
   ctx.reflect.provide('tradingStageViews', stageViews)
 
+  const selectQuoteInstrument = (inst: { market: string; symbol: string; name?: string | undefined }): void => {
+    const targetMarket = (inst.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(inst.market) ? inst.market : 'cn') as MarketId
+    const next: Instrument = { market: targetMarket, symbol: inst.symbol, ...(inst.name ? { name: inst.name } : {}) }
+    selection.applyHost(next)
+    void putHostSelection(next).catch(() => {})
+  }
+
+  const focusTradeOnChart = (input: FocusTradeInput): void => {
+    const targetMarket = (input.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(input.market) ? input.market : 'cn') as MarketId
+    const code = input.symbol.replace(/\.(SH|SZ|BJ|HK)$/i, '')
+    const focus: ReplayChartFocus = {
+      market: targetMarket,
+      symbol: input.symbol,
+      target: input.target === 'exit' && input.exitDate ? 'cross' : 'signal',
+      signalLabelKey: 'trade.buy',
+      ...(input.exitDate ? { crossLabelKey: 'trade.sell' as const } : {}),
+      diagnosisDate: input.signalDate ?? input.entryDate,
+      signal: {
+        date: input.entryDate,
+        code,
+        name: input.name ?? input.symbol,
+        industry: '',
+        crossDate: input.exitDate ?? null,
+        daysAbove: null,
+        returns: { 2: null, 3: null },
+      },
+    }
+    const next: Instrument = { market: targetMarket, symbol: input.symbol, ...(input.name ? { name: input.name } : {}) }
+    selection.applyHost(next)
+    replayChartFocus.set(focus)
+    void putHostSelection(next).catch(() => {})
+  }
+
+  registerStrategyItemSelectHandler((item, kind) => {
+    if (kind === 'backtest') {
+      focusTradeOnChart({
+        market: item.market,
+        symbol: item.symbol,
+        name: item.name,
+        signalDate: item.signalDate,
+        entryDate: item.entryDate,
+        exitDate: item.exitDate,
+        target: 'entry',
+      })
+      return
+    }
+    replayChartFocus.set(null)
+    requestStageView('quote')
+    selectQuoteInstrument({ market: item.market, symbol: item.symbol, name: item.name })
+  })
+
   // 视图包的桥依赖面：provide tradingBridge（K线/策略/知识卡 fetch + SSE 订阅
   // 共享单例 + 当前自选/分组池与跳图复盘动作）。视图包不 import shell 内部模块，只经服务 inject。
   ctx.reflect.provide('tradingBridge', createTradingBridgeService({
@@ -211,37 +263,9 @@ export function apply(ctx: ClientContext): void {
         items: rows.map(r => ({ market: r.market || m, symbol: r.symbol, ...(r.name ? { name: r.name } : {}) })),
       }
     },
-    selectInstrument: (inst) => {
-      const targetMarket = (inst.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(inst.market) ? inst.market : 'cn') as MarketId
-      const next: Instrument = { market: targetMarket, symbol: inst.symbol, ...(inst.name ? { name: inst.name } : {}) }
-      selection.applyHost(next)
-      void putHostSelection(next).catch(() => {})
-    },
-    focusChartOnTrade: (input) => {
-      const targetMarket = (input.market && ['cn', 'hk', 'us', 'crypto', 'futures', 'global'].includes(input.market) ? input.market : 'cn') as MarketId
-      const code = input.symbol.replace(/\.(SH|SZ|BJ|HK)$/i, '')
-      const focus: ReplayChartFocus = {
-        market: targetMarket,
-        symbol: input.symbol,
-        target: input.target === 'exit' && input.exitDate ? 'cross' : 'signal',
-        signalLabelKey: 'trade.buy',
-        ...(input.exitDate ? { crossLabelKey: 'trade.sell' as const } : {}),
-        diagnosisDate: input.signalDate ?? input.entryDate,
-        signal: {
-          date: input.entryDate,
-          code,
-          name: input.name ?? input.symbol,
-          industry: '',
-          crossDate: input.exitDate ?? null,
-          daysAbove: null,
-          returns: { 2: null, 3: null },
-        },
-      }
-      const next: Instrument = { market: targetMarket, symbol: input.symbol, ...(input.name ? { name: input.name } : {}) }
-      selection.applyHost(next)
-      replayChartFocus.set(focus)
-      void putHostSelection(next).catch(() => {})
-    },
+    selectInstrument: selectQuoteInstrument,
+    focusChartOnTrade: focusTradeOnChart,
+    publishStrategyResults,
   }))
 
   // 市场快讯（2026-09-13 迁出中栏）：原 flash stage 注册已移除——快讯改为右缘

@@ -15,7 +15,7 @@ import { StrategyView } from './StrategyView.tsx'
 import { StrategyBacktestCard, StrategyAuthorCard } from './toolview.tsx'
 import type { StrategyEditorSaveInput } from './StrategyEditor.tsx'
 import type { ScreenerEditorSaveInput } from './ScreenerEditor.tsx'
-import type { SelectionState } from './shell-faces.ts'
+import type { SelectionState, StrategyRightPanelPayload } from './shell-faces.ts'
 import './contract.ts'
 
 import { en, zh } from './locales.ts'
@@ -72,6 +72,10 @@ interface BridgeService {
     target?: 'entry' | 'exit' | undefined
   }): void
   selectInstrument?(inst: { market: string; symbol: string; name?: string }): void
+  publishStrategyResults?(
+    payload: StrategyRightPanelPayload,
+    options?: { openPanel?: boolean | undefined; activeKey?: string | undefined },
+  ): void
 }
 
 export function apply(ctx: ClientContext): void {
@@ -105,6 +109,7 @@ export function apply(ctx: ClientContext): void {
       getWatchlistPool: faces.tradingBridge.getWatchlistPool?.bind(faces.tradingBridge),
       focusChartOnTrade: faces.tradingBridge.focusChartOnTrade?.bind(faces.tradingBridge),
       selectInstrument: faces.tradingBridge.selectInstrument?.bind(faces.tradingBridge),
+      publishStrategyResults: faces.tradingBridge.publishStrategyResults?.bind(faces.tradingBridge),
     }
     faces.tradingStageViews.register({
       id: 'strategy',

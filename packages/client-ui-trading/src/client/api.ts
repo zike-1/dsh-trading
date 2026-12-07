@@ -12,6 +12,7 @@ import type { CustomStrategyRecord, CustomScreenerRecord } from '@dshtrading/str
 import type { FloatShareEvent } from './float-history.ts'
 import type { FxSnapshot, HoldingsBaseCurrency, HoldingsBookSnapshot, NewHolding, NewHoldingInput } from './holdings-types.ts'
 import type { GuiOrderApprovalContext } from './gui-approval.ts'
+import type { StrategyRightPanelPayload } from './screener-results-store.ts'
 
 export class BridgeError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string) {
@@ -1605,6 +1606,7 @@ export interface TradingBridgeExtras {
   getWatchlistPool?: ((preferredMarket?: string) => WatchlistPoolSnapshot) | undefined
   focusChartOnTrade?: ((input: FocusTradeInput) => void) | undefined
   selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
+  publishStrategyResults?: ((payload: StrategyRightPanelPayload, options?: { openPanel?: boolean | undefined; activeKey?: string | undefined }) => void) | undefined
 }
 
 export interface TradingBridgeService extends TradingBridgeExtras {

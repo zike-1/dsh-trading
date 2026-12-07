@@ -25,7 +25,7 @@ import {
   type StrategySignal,
   type Kline,
 } from '@dshtrading/strategies'
-import { readJson, writeJson, type SelectionState } from './shell-faces.ts'
+import { hasStoredKey, readJson, writeJson, type SelectionState, type StrategyRightPanelPayload } from './shell-faces.ts'
 import { IconStrategy } from './icons.tsx'
 import { ScreenerPane } from './ScreenerPane.tsx'
 import { StrategyEditor, type StrategyEditorSaveInput } from './StrategyEditor.tsx'
@@ -124,6 +124,52 @@ interface BatchBacktestSummary {
   avgMfe: number
   avgMae: number
   trades: EnrichedTradeRow[]
+}
+
+/** 模块级批量回测结果缓存（按 market:strategyId 记忆）：切到 K 线复盘再切回策略页时直接恢复，无需重新扫描自选池。 */
+const batchCacheByKey = new Map<string, BatchBacktestSummary>()
+
+function buildBacktestRightPanelPayload(
+  strat: StrategyDefinition | null,
+  fallbackTitle: string,
+  tradeRows: readonly EnrichedTradeRow[],
+  t: (key: StrategyLocaleKey, params?: Record<string, unknown>) => string,
+): StrategyRightPanelPayload {
+  const title = strat !== null ? strategyName(strat, t) : fallbackTitle
+  return {
+    kind: 'backtest',
+    title,
+    groupName: title,
+    items: tradeRows.map((tr) => {
+      const reasonText = screenerReason({
+        reason: tr.entryReason,
+        ...(tr.entryReasonKey !== undefined ? { reasonKey: tr.entryReasonKey } : {}),
+        ...(tr.entryReasonParams !== undefined ? { reasonParams: tr.entryReasonParams } : {}),
+      }, t)
+      const badge = tr.status === 'pending'
+        ? t('sv.trades.statusPendingEntry')
+        : formatPercent(tr.returnPercent, true)
+      const badgeTone: 'up' | 'down' | 'neutral' = tr.status === 'pending'
+        ? 'neutral'
+        : (tr.returnPercent >= 0 ? 'up' : 'down')
+      const subtitle = tr.status === 'pending'
+        ? tr.signalDate
+        : `${tr.entryDate} -> ${tr.status === 'holding' ? t('sv.trades.statusHolding') : (tr.exitDate ?? '--')}`
+      return {
+        key: tr.key,
+        market: tr.market,
+        symbol: tr.symbol,
+        ...(tr.name ? { name: tr.name } : {}),
+        badge,
+        badgeTone,
+        subtitle,
+        reason: reasonText,
+        signalDate: tr.signalDate,
+        entryDate: tr.entryDate,
+        ...(tr.status === 'closed' && tr.exitDate ? { exitDate: tr.exitDate } : {}),
+      }
+    }),
+  }
 }
 
 /** 从单只股票的 K 线与回测结果提取包含买入依据、期间最高浮盈/最大浮亏及未平仓信号的完整交易明细。 */
@@ -300,6 +346,10 @@ export interface StrategyViewProps {
       target?: 'entry' | 'exit' | undefined
     }) => void) | undefined
     selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
+    publishStrategyResults?: ((
+      payload: StrategyRightPanelPayload,
+      options?: { openPanel?: boolean | undefined; activeKey?: string | undefined },
+    ) => void) | undefined
   }
   useSelection?: UseStoreState<SelectionState> | undefined
 }
@@ -332,6 +382,9 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
   const symbolName = activeInst.name
 
   const [stored] = useState<StrategyStateStored>(() => {
+    if (!hasStoredKey(STRATEGY_STORE_KEY)) {
+      batchCacheByKey.clear()
+    }
     return readJson<StrategyStateStored>(STRATEGY_STORE_KEY, DEFAULT_STORED)
   })
 
@@ -431,7 +484,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     const nextState: StrategyStateStored = {
       section,
       scope,
-      strategyId: currentStrategy?.id ?? selectedId,
+      strategyId: selectedId || currentStrategy?.id || DEFAULT_STORED.strategyId,
       paramsMap,
       horizon,
     }
@@ -602,7 +655,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         sumMae += tr.maxAdversePct
       }
 
-      setBatchResult({
+      const summary: BatchBacktestSummary = {
         stocksCovered,
         totalTrades,
         openCount: openRows.length,
@@ -612,7 +665,18 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         avgMfe: totalTrades > 0 ? sumMfe / totalTrades : 0,
         avgMae: totalTrades > 0 ? sumMae / totalTrades : 0,
         trades: [...openRows, ...closedRows],
-      })
+      }
+      if (selectedId !== strat.id) {
+        setSelectedId(strat.id)
+      }
+      batchCacheByKey.set(`${market}:${strat.id}`, summary)
+      setBatchResult(summary)
+      if (summary.trades.length > 0) {
+        stableBridge.publishStrategyResults?.(
+          buildBacktestRightPanelPayload(strat, symbol, summary.trades, t),
+          { openPanel: false },
+        )
+      }
     } finally {
       if (runSeqRef.current === seq) {
         setLoading(false)
@@ -631,13 +695,13 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
   }
 
   // 单股模式下：切换左侧股票或切换策略卡时自动计算最新 750 根日 K 回测；
-  // 批量模式下：切换策略卡时清空上一次旧策略汇总，等待用户点「运行批量回测」。
+  // 批量模式下：若该策略已有本轮缓存则直接恢复（切去看 K 线再回策略页无需重跑），仅在切换未跑过的策略卡时清空。
   useEffect(() => {
     if (section !== 'quant' || currentStrategy === null) return
     if (scope === 'single') {
       void runSingleBacktest(currentStrategy, currentParams)
     } else {
-      setBatchResult(null)
+      setBatchResult(batchCacheByKey.get(`${market}:${currentStrategy.id}`) ?? null)
       setErrorMsg(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -723,10 +787,14 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     return strategyParadigms.filter((d) => tombstones.includes(d.id))
   }, [tombstones, mgmtAvailable])
 
-  const canJumpChart = stableBridge.focusChartOnTrade !== undefined
+  const canJumpChart = stableBridge.focusChartOnTrade !== undefined || stableBridge.publishStrategyResults !== undefined
   const jumpToTrade = (tr: EnrichedTradeRow, target: 'entry' | 'exit' = 'entry') => {
-    if (!stableBridge.focusChartOnTrade) return
-    stableBridge.focusChartOnTrade({
+    const activeTrades = scope === 'pool' ? (batchResult?.trades ?? [tr]) : (singleResult?.trades ?? [tr])
+    stableBridge.publishStrategyResults?.(
+      buildBacktestRightPanelPayload(currentStrategy, symbol, activeTrades, t),
+      { openPanel: true, activeKey: tr.key },
+    )
+    stableBridge.focusChartOnTrade?.({
       market: tr.market,
       symbol: tr.symbol,
       name: tr.name,

@@ -13,6 +13,38 @@ export interface SelectionState {
   instrument: { market: string; symbol: string; name?: string } | null
 }
 
+/** 右侧「选股 / 策略结果」面板单条数据形状（与 shell screener-results-store 结构对齐）。 */
+export interface StrategyRightPanelItem {
+  key: string
+  market: string
+  symbol: string
+  name?: string | undefined
+  badge?: string | undefined
+  badgeTone?: 'up' | 'down' | 'neutral' | undefined
+  subtitle?: string | undefined
+  reason: string
+  signalDate?: string | undefined
+  entryDate: string
+  exitDate?: string | undefined
+}
+
+/** 同步到右侧面板的结果载荷。 */
+export interface StrategyRightPanelPayload {
+  kind: 'screener' | 'backtest'
+  title: string
+  groupName: string
+  items: StrategyRightPanelItem[]
+  activeKey?: string | undefined
+}
+
+export function hasStoredKey(key: string): boolean {
+  try {
+    return localStorage.getItem(key) !== null
+  } catch {
+    return false
+  }
+}
+
 /** localStorage read that survives unavailable storage (privacy mode) and corrupt JSON. */
 export function readJson<T>(key: string, fallback: T): T {
   try {

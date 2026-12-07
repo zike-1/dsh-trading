@@ -296,3 +296,49 @@
   color: var(--dsw-futu-warn, #d97706);
   background: rgba(217, 119, 6, 0.1);
 }
+
+.row[data-active='true'] {
+  background: var(--dsw-futu-bg-surface-active, rgba(37, 99, 235, 0.12));
+  border-left: 3px solid var(--dsw-futu-accent, #2563eb);
+  padding-left: 7px;
+}
+
+.badgeNeutral {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-futu-text-primary, #1a1e24);
+}
+
+.badgeUp {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-futu-up, #e64545);
+}
+
+.badgeDown {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-futu-down, #2ba471);
+}
+
+.subtitle {
+  font-size: 11px;
+  color: var(--dsw-futu-text-secondary, #5f6672);
+  font-variant-numeric: tabular-nums;
+}
+
+.navRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
