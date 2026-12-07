@@ -9,7 +9,7 @@
  * 接管 A 股个股和场内 ETF（ETF 价格精度和成交量单位另有处理，见 decodeDayFile）；
  * 指数的成交量口径不同，LOF 等其它基金没核对过，都留给接口。
  */
-import { readFile } from 'node:fs/promises'
+import { open, readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Kline } from '@dshtrading/api'
 import { tdxDir } from './local-data-config.ts'
@@ -290,4 +290,119 @@ export async function localDailyKlines(symbol: string, limit: number | undefined
   }
   const joined = joinTail(local, tail)
   return joined === null ? null : joined.slice(-count)
+}
+
+const TNF_HEADER = 50
+const TNF_RECORD = 360
+const TNF_NAME_OFFSET = 31
+const TNF_FILES: ReadonlyArray<readonly [market: 'sh' | 'sz' | 'bj', file: string]> = [
+  ['sh', 'shs.tnf'],
+  ['sz', 'szs.tnf'],
+  ['bj', 'bjs.tnf'],
+]
+const MIN_SCREENER_BARS = 60
+const ACTIVE_WINDOW_MS = 20 * DAY_MS
+
+function isStStockName(name: string): boolean {
+  return name.includes('ST') || name.endsWith('退') || name.startsWith('退市')
+}
+
+async function readLocalTnfNames(root: string): Promise<Map<string, string>> {
+  const names = new Map<string, string>()
+  const decoder = new TextDecoder('gbk')
+  for (const [market, filename] of TNF_FILES) {
+    let raw: Buffer
+    try {
+      raw = await readFile(join(root, 'T0002', 'hq_cache', filename))
+    } catch {
+      continue
+    }
+    for (let off = TNF_HEADER; off + TNF_RECORD <= raw.length; off += TNF_RECORD) {
+      const code = raw.subarray(off, off + 6).toString('ascii')
+      if (!/^\d{6}$/.test(code)) continue
+      const nameSlice = raw.subarray(off + TNF_NAME_OFFSET, off + TNF_RECORD)
+      const nul = nameSlice.indexOf(0)
+      const bytes = nul >= 0 ? nameSlice.subarray(0, nul) : nameSlice
+      const decoded = decoder.decode(bytes).replace(/\s+/g, '')
+      if (decoded) names.set(`${market}${code}`, decoded)
+    }
+  }
+  return names
+}
+
+/**
+ * 从本机通达信（vipdoc + T0002/hq_cache/*.tnf）读取活跃非 ST 的 A 股全集名册，
+ * 按最近一日成交额降序排列（供选股器扫描池按流动性优先扫描）。未配置通达信时返回 []。
+ */
+export async function readLocalCnSymbols(): Promise<Array<{ symbol: string; name?: string }>> {
+  const root = tdxDir()
+  if (root === undefined) return []
+  const names = await readLocalTnfNames(root)
+  const candidates: Array<{ key: string; market: 'sh' | 'sz' | 'bj'; code: string; file: string; name?: string }> = []
+
+  for (const market of ['sh', 'sz', 'bj'] as const) {
+    const dir = join(root, 'vipdoc', market, 'lday')
+    let entries: string[]
+    try {
+      entries = await readdir(dir)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.toLowerCase().endsWith('.day')) continue
+      const key = entry.slice(0, -4).toLowerCase()
+      if (!isAShareStock(key)) continue
+      const code = key.slice(2)
+      if (!/^\d{6}$/.test(code)) continue
+      const name = names.get(key)
+      if (name !== undefined && isStStockName(name)) continue
+      candidates.push({ key, market, code, file: join(dir, entry), ...(name ? { name } : {}) })
+    }
+  }
+  if (candidates.length === 0) return []
+
+  const inspected: Array<{ symbol: string; name?: string; lastDate: number; amount: number }> = []
+  let maxDate = 0
+  let cursor = 0
+  const workerCount = Math.min(48, candidates.length)
+
+  const inspectWorker = async (): Promise<void> => {
+    const buf = Buffer.alloc(RECORD_SIZE)
+    while (cursor < candidates.length) {
+      const item = candidates[cursor]!
+      cursor += 1
+      let fh: Awaited<ReturnType<typeof open>> | undefined
+      try {
+        fh = await open(item.file, 'r')
+        const st = await fh.stat()
+        if (st.size < MIN_SCREENER_BARS * RECORD_SIZE || st.size % RECORD_SIZE !== 0) continue
+        const { bytesRead } = await fh.read(buf, 0, RECORD_SIZE, st.size - RECORD_SIZE)
+        if (bytesRead < RECORD_SIZE) continue
+        const lastDate = buf.readUInt32LE(0)
+        const close = buf.readUInt32LE(16)
+        const amount = buf.readFloatLE(20)
+        if (lastDate < 19900101 || lastDate > 21001231 || close <= 0) continue
+        if (lastDate > maxDate) maxDate = lastDate
+        inspected.push({
+          symbol: `${item.code}.${item.market.toUpperCase()}`,
+          ...(item.name ? { name: item.name } : {}),
+          lastDate,
+          amount: Number.isFinite(amount) && amount > 0 ? amount : 0,
+        })
+      } catch {
+        /* 单文件损坏或无法读取时跳过 */
+      } finally {
+        await fh?.close().catch(() => {})
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => inspectWorker()))
+  if (inspected.length === 0) return []
+
+  const maxTime = dateToOpenTime(maxDate)
+  return inspected
+    .filter(item => maxTime - dateToOpenTime(item.lastDate) <= ACTIVE_WINDOW_MS)
+    .sort((a, b) => (b.amount - a.amount) || a.symbol.localeCompare(b.symbol))
+    .map(({ symbol, name }) => ({ symbol, ...(name ? { name } : {}) }))
 }

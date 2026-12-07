@@ -23,7 +23,7 @@
  */
 import { readLocalAmv } from './local-amv.ts'
 import { readLocalFloatHistory } from './local-gbbq.ts'
-import { localDailyKlines, localDailyThrough, type DataStatusWire } from './local-klines.ts'
+import { localDailyKlines, localDailyThrough, readLocalCnSymbols, type DataStatusWire } from './local-klines.ts'
 import { instrumentFormOf } from '@dshtrading/api'
 import type { ActiveBuySnapshot, AccountBalance, DerivativesData, DerivativesHistory, FundamentalsPackage, InstrumentAssetClass, InstrumentForm, InstrumentRef, Interval, Kline, KlineCapability, MacroCalendarEntry, MacroRateEntry, MarketDataService, NewsAggregator, NewsItem, Order, Orderbook, OrderRequest, Position, PredictionFeed, PredictionMeeting, SouthboundHoldingHistory, StockFundamentals, Ticker, TradeFill, TradeService, TradeTick } from '@dshtrading/api'
 import { aggregateNews as aggregateCnNews, fetchCnFundamentalsPackage } from '@dshtrading/kit-cn'
@@ -1118,10 +1118,18 @@ export class TradingBridge {
   /** 动态标的全集（带 30min 进程内缓存；未实现或异常静默回落空列表）。 */
   async symbols(market: string, query?: string): Promise<SymbolsWire> {
     const service = this.#requireMarketService(market)
+    const trimmed = query?.trim().toLowerCase()
     if (typeof service.listInstruments !== 'function') {
+      if (!trimmed && market === 'cn') {
+        const cached = this.symbolsCache.getFresh(market, Date.now())
+        if (cached !== undefined) return { symbols: cached }
+        const localCn = await readLocalCnSymbols()
+        const symbols = localCn.map(toSymbolInfoWire)
+        if (symbols.length > 0) this.symbolsCache.set(market, symbols, Date.now())
+        return { symbols }
+      }
       return { symbols: [] }
     }
-    const trimmed = query?.trim().toLowerCase()
     if (trimmed) {
       const matches = (s: SymbolInfoWire): boolean =>
         s.symbol.toLowerCase().includes(trimmed) || (s.name !== undefined && s.name.toLowerCase().includes(trimmed))
@@ -1154,7 +1162,13 @@ export class TradingBridge {
     }
     try {
       const list = await service.listInstruments()
-      const symbols: SymbolInfoWire[] = Array.isArray(list) ? list.map(toSymbolInfoWire) : []
+      let symbols: SymbolInfoWire[] = Array.isArray(list) ? list.map(toSymbolInfoWire) : []
+      // 腾讯 A 股连接器的 listInstruments 仅支持按关键词联想，无参调用恒返 []；
+      // 配置了本机通达信时，用本地活跃非 ST 的 A 股名册（按成交额降序）补齐选股全集。
+      if (symbols.length === 0 && market === 'cn') {
+        const localCn = await readLocalCnSymbols()
+        if (localCn.length > 0) symbols = localCn.map(toSymbolInfoWire)
+      }
       this.symbolsCache.set(market, symbols, Date.now())
       return { symbols }
     } catch {

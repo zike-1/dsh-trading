@@ -3,8 +3,8 @@
  *
  * @vitest-environment jsdom
  */
-import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { buildEnrichedTrades, StrategyView } from '../src/client/StrategyView.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { StrategyLocaleKey } from '../src/client/contract.ts'
@@ -32,6 +32,9 @@ const t = (key: StrategyLocaleKey, params?: Record<string, unknown>): string => 
 }
 
 describe('策略回测过往交易详情与A股联动', () => {
+  afterEach(() => {
+    cleanup()
+  })
   it('用户查看单笔交易详情时可看到信号日、买入触发依据与期间最高浮盈最大浮亏', () => {
     // Given 一段触发入场并在数日后离场的 A 股日线与回测结果。
     const dayMs = 86_400_000
@@ -133,5 +136,55 @@ describe('策略回测过往交易详情与A股联动', () => {
       symbol: '000791.SZ',
       name: '甘肃能源',
     })
+  })
+
+  it('用户切换到选股策略时默认按沪深主板过滤A股名册且命中行支持点击跳回K线图', async () => {
+    // Given 本地名册同时含沪市主板 600519.SH 与创业板 300750.SZ，且股价持续走高满足均线多头排列。
+    localStorage.clear()
+    const dayMs = 86_400_000
+    const start = Date.parse('2026-03-01T01:30:00Z')
+    const bullBars: Kline[] = Array.from({ length: 140 }, (_, i) => ({
+      openTime: start + i * dayMs,
+      open: 10 + i * 0.2,
+      high: 10.3 + i * 0.2,
+      low: 9.9 + i * 0.2,
+      close: 10.2 + i * 0.2,
+      volume: 2000,
+    }))
+    const fetchKlines = vi.fn().mockResolvedValue(bullBars)
+    const fetchSymbols = vi.fn().mockResolvedValue([
+      { symbol: '600519.SH', name: '贵州茅台' },
+      { symbol: '300750.SZ', name: '宁德时代' },
+    ])
+    const focusChartOnTrade = vi.fn()
+
+    // When 用户切到选股策略并点击运行选股。
+    const { getByText, queryByText } = render(
+      <StrategyView
+        t={t}
+        useSelection={(sel) => sel({ instrument: { market: 'cn', symbol: '600519.SH', name: '贵州茅台' } })}
+        bridge={{
+          fetchKlines,
+          fetchCustomStrategies: async () => [],
+          fetchSymbols,
+          subscribeTradingEvents: () => () => {},
+          focusChartOnTrade,
+        }}
+      />,
+    )
+    fireEvent.click(getByText('选股策略'))
+    fireEvent.click(getByText('运行选股'))
+
+    // Then 仅扫描沪深主板 600519.SH（剔除 300750.SZ），且点击看K线可跳回日线图定位。
+    await waitFor(() => {
+      expect(getByText('贵州茅台')).toBeTruthy()
+    })
+    expect(queryByText('宁德时代')).toBeNull()
+    fireEvent.click(getByText('看K线'))
+    expect(focusChartOnTrade).toHaveBeenCalledWith(expect.objectContaining({
+      market: 'cn',
+      symbol: '600519.SH',
+      name: '贵州茅台',
+    }))
   })
 })

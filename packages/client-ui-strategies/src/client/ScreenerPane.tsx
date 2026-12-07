@@ -30,10 +30,13 @@ import { ScreenerEditor, type ScreenerEditorSaveInput } from './ScreenerEditor.t
 import type { StrategyLocaleKey } from './contract.ts'
 import css from './StrategyView.module.css'
 
+type ScreenerScope = 'main' | 'all' | 'pool'
+
 interface ScreenerStateStored {
   screenerId: string
   paramsMap: Record<string, Record<string, number>>
   scanLimit: number
+  scope?: ScreenerScope | undefined
 }
 
 const SCREENER_STORE_KEY = 'dshtrading.screener.v1'
@@ -42,16 +45,33 @@ const SCREENER_STORE_KEY = 'dshtrading.screener.v1'
 const SCAN_EVAL_TIMEOUT_MS = 1000
 
 const DEFAULT_STORED: ScreenerStateStored = {
-  screenerId: 'scr.ma-bull-align',
+  screenerId: 'scr.zt_dual_bull',
   paramsMap: {},
   scanLimit: 300,
+  scope: 'main',
 }
 
 /** 扫描并发上限：保护公共数据源（每标的 1 次日 K 请求），不追求扫描速度。 */
 const SCAN_CONCURRENCY = 5
 
 const SCAN_LIMIT_MIN = 50
-const SCAN_LIMIT_MAX = 800
+const SCAN_LIMIT_MAX = 5000
+const CN_MAIN_BOARD_RE = /^(60[0135]\d{3}\.SH|00[0123]\d{3}\.SZ)$/i
+
+const SHANGHAI_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+
+function formatScreenerDay(timestamp: number, mkt: string): string {
+  if (mkt === 'cn' || mkt === 'hk' || mkt === 'futures') {
+    return SHANGHAI_DAY_FMT.format(new Date(timestamp))
+  }
+  const d = new Date(timestamp)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
 
 /**
  * 单次扫描的日 K 窗口。必须覆盖全部内置选股器在参数上限下的数据需求，
@@ -62,8 +82,10 @@ const SCAN_LIMIT_MAX = 800
 const SCAN_KLINE_LIMIT = 500
 
 interface ScanRow {
+  readonly market: string
   readonly symbol: string
   readonly name?: string
+  readonly date: string
   readonly price: number
   readonly metrics: Readonly<Record<string, number>>
   readonly reason: string
@@ -82,12 +104,27 @@ export interface ScreenerPaneProps {
   bridge: {
     fetchKlines: (market: string, symbol: string, interval: string, limit: number) => Promise<Kline[]>
     fetchSymbols: (market: string) => Promise<Array<{ symbol: string; name?: string }>>
-    subscribeTradingEvents?: ((handlers: { strategies?: () => void }) => () => void) | undefined
+    subscribeTradingEvents?: ((handlers: { strategies?: () => void; watchlists?: () => void }) => () => void) | undefined
     fetchCustomScreeners?: (() => Promise<Array<Record<string, unknown>>>) | undefined
     saveCustomScreener?: ((input: ScreenerEditorSaveInput) => Promise<{ ok: true } | { ok: false; reason: string } | null>) | undefined
     deleteCustomScreener?: ((id: string) => Promise<boolean>) | undefined
     resetScreener?: ((id: string) => Promise<{ ok: boolean; changed: boolean } | null>) | undefined
     fetchStrategyTombstones?: (() => Promise<string[]>) | undefined
+    getWatchlistPool?: ((preferredMarket?: string) => {
+      kind: 'group' | 'watchlist'
+      groupName?: string | undefined
+      market?: string | undefined
+      items: Array<{ market: string; symbol: string; name?: string }>
+    }) | undefined
+    focusChartOnTrade?: ((input: {
+      market: string
+      symbol: string
+      name?: string | undefined
+      signalDate?: string | undefined
+      entryDate: string
+      exitDate?: string | undefined
+      target?: 'entry' | 'exit' | undefined
+    }) => void) | undefined
     selectInstrument?: ((inst: { market: string; symbol: string; name?: string }) => void) | undefined
   }
 }
@@ -95,7 +132,11 @@ export interface ScreenerPaneProps {
 export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
   const [stored] = useState<ScreenerStateStored>(() => readJson<ScreenerStateStored>(SCREENER_STORE_KEY, DEFAULT_STORED))
   const [selectedId, setSelectedId] = useState<string>(stored.screenerId ?? DEFAULT_STORED.screenerId)
+  const [scanScope, setScanScope] = useState<ScreenerScope>(
+    stored.scope === 'pool' || stored.scope === 'all' || stored.scope === 'main' ? stored.scope : 'main',
+  )
   const [showDeleted, setShowDeleted] = useState(false)
+  const [poolVersion, setPoolVersion] = useState(0)
   const [paramsMap, setParamsMap] = useState<Record<string, Record<string, number>>>(stored.paramsMap ?? {})
   const [scanLimit, setScanLimit] = useState<number>(() => {
     const raw = stored.scanLimit
@@ -148,7 +189,10 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
       }
     }
     void load()
-    const unsubscribe = stableBridge.subscribeTradingEvents?.({ strategies: () => { void load() } })
+    const unsubscribe = stableBridge.subscribeTradingEvents?.({
+      strategies: () => { void load() },
+      watchlists: () => { setPoolVersion((v) => v + 1) },
+    })
     return () => { cancelled = true; unsubscribe?.() }
   }, [stableBridge, hasManagement, reloadKey])
 
@@ -182,9 +226,29 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
     return res
   }, [currentScreener, paramsMap])
 
+  const effectiveScope: ScreenerScope = market !== 'cn' && scanScope === 'main' ? 'all' : scanScope
+
+  const poolSnapshot = useMemo(() => {
+    void poolVersion
+    return stableBridge.getWatchlistPool?.(market) ?? null
+  }, [stableBridge, market, poolVersion])
+
+  const poolDisplayText = useMemo(() => {
+    if (!poolSnapshot) return market.toUpperCase()
+    if (poolSnapshot.kind === 'group' && poolSnapshot.groupName) {
+      return t('sv.pool.groupLabel', { name: poolSnapshot.groupName, count: poolSnapshot.items.length })
+    }
+    return t('sv.pool.watchlistLabel', { count: poolSnapshot.items.length })
+  }, [poolSnapshot, market, t])
+
   // 同步持久化
   const persist = (next: ScreenerStateStored) => {
     writeJson(SCREENER_STORE_KEY, next)
+  }
+
+  const handleScopeChange = (nextScope: ScreenerScope) => {
+    setScanScope(nextScope)
+    persist({ screenerId: selectedId, paramsMap, scanLimit, scope: nextScope })
   }
 
   const handleParamChange = (key: string, value: number) => {
@@ -194,14 +258,14 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
       [currentScreener.id]: { ...(paramsMap[currentScreener.id] ?? {}), [key]: value },
     }
     setParamsMap(nextMap)
-    persist({ screenerId: selectedId, paramsMap: nextMap, scanLimit })
+    persist({ screenerId: selectedId, paramsMap: nextMap, scanLimit, scope: scanScope })
   }
 
   const handleScanLimitChange = (value: number) => {
     if (!Number.isFinite(value)) return
     const clamped = Math.min(SCAN_LIMIT_MAX, Math.max(SCAN_LIMIT_MIN, Math.round(value)))
     setScanLimit(clamped)
-    persist({ screenerId: selectedId, paramsMap, scanLimit: clamped })
+    persist({ screenerId: selectedId, paramsMap, scanLimit: clamped, scope: scanScope })
   }
 
   /* ---------------- 选股器管理动作（2026-09-07） ---------------- */
@@ -274,22 +338,40 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
     setProgress({ done: 0, total: 0, hits: 0, failed: 0 })
     setUniverseSize(null)
     try {
-      // 能力预检：宿主 tradingBridge 提供方若为旧版（无 fetchSymbols），
-      // 落到「名册不可用」的诚实降级文案，而非泛化的 TypeError 报错。
-      if (typeof bridge.fetchSymbols !== 'function') {
-        setErrorMsg(t('sv.screener.noUniverse'))
-        setScanning(false)
-        return
+      let capped: Array<{ market: string; symbol: string; name?: string }> = []
+      if (effectiveScope === 'pool') {
+        const pool = stableBridge.getWatchlistPool?.(market)
+        if (!pool || pool.items.length === 0) {
+          setErrorMsg(t('sv.pool.empty'))
+          setScanning(false)
+          return
+        }
+        capped = pool.items
+        setUniverseSize(pool.items.length)
+      } else {
+        if (typeof bridge.fetchSymbols !== 'function') {
+          setErrorMsg(t('sv.screener.noUniverse'))
+          setScanning(false)
+          return
+        }
+        const rawUniverse = await bridge.fetchSymbols(market)
+        if (runIdRef.current !== runId) return
+        if (!rawUniverse || rawUniverse.length === 0) {
+          setErrorMsg(t('sv.screener.noUniverse'))
+          setScanning(false)
+          return
+        }
+        const filtered = effectiveScope === 'main' && market === 'cn'
+          ? rawUniverse.filter((s) => CN_MAIN_BOARD_RE.test(s.symbol))
+          : rawUniverse
+        const activeUniverse = filtered.length > 0 ? filtered : rawUniverse
+        capped = activeUniverse.slice(0, scanLimit).map((s) => ({
+          market,
+          symbol: s.symbol,
+          ...(s.name ? { name: s.name } : {}),
+        }))
+        setUniverseSize(activeUniverse.length)
       }
-      const universe = await bridge.fetchSymbols(market)
-      if (runIdRef.current !== runId) return
-      if (!universe || universe.length === 0) {
-        setErrorMsg(t('sv.screener.noUniverse'))
-        setScanning(false)
-        return
-      }
-      const capped = universe.slice(0, scanLimit)
-      setUniverseSize(universe.length)
       setProgress({ done: 0, total: capped.length, hits: 0, failed: 0 })
 
       const hits: ScanRow[] = []
@@ -313,15 +395,18 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
           const inst = capped[cursor]!
           cursor += 1
           try {
-            const bars = await bridge.fetchKlines(market, inst.symbol, '1d', SCAN_KLINE_LIMIT)
+            const bars = await bridge.fetchKlines(inst.market, inst.symbol, '1d', SCAN_KLINE_LIMIT)
             if (runIdRef.current !== runId) return
             if (bars && bars.length > 0) {
               const match = await evalOne(bars)
               if (match) {
+                const lastBar = bars[bars.length - 1]!
                 hits.push({
+                  market: inst.market,
                   symbol: inst.symbol,
                   ...(inst.name ? { name: inst.name } : {}),
-                  price: bars[bars.length - 1]!.close,
+                  date: formatScreenerDay(lastBar.openTime, inst.market),
+                  price: lastBar.close,
                   metrics: match.metrics,
                   reason: match.reason,
                   ...(match.reasonKey !== undefined ? { reasonKey: match.reasonKey } : {}),
@@ -460,8 +545,42 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
         </div>
       ) : (
         <>
-          {/* 参数 + 扫描池上限 + 运行条 */}
+          {/* 扫描范围 + 参数 + 扫描池上限 + 运行条 */}
           <div className={css.configBar}>
+            <div className={css.horizonSelector} role="tablist">
+              {market === 'cn' && (
+                <button
+                  type="button"
+                  className={css.horizonBtn}
+                  disabled={scanning}
+                  data-active={effectiveScope === 'main' ? 'true' : undefined}
+                  onClick={() => handleScopeChange('main')}
+                >
+                  {t('sv.screener.scope.mainBoard')}
+                </button>
+              )}
+              <button
+                type="button"
+                className={css.horizonBtn}
+                disabled={scanning}
+                data-active={effectiveScope === 'all' ? 'true' : undefined}
+                onClick={() => handleScopeChange('all')}
+              >
+                {t('sv.screener.scope.allMarket')}
+              </button>
+              {stableBridge.getWatchlistPool !== undefined && (
+                <button
+                  type="button"
+                  className={css.horizonBtn}
+                  disabled={scanning}
+                  data-active={effectiveScope === 'pool' ? 'true' : undefined}
+                  onClick={() => handleScopeChange('pool')}
+                >
+                  {t('sv.screener.scope.pool')}
+                </button>
+              )}
+            </div>
+
             {currentScreener.params.map((p) => (
               <div key={p.key} className={css.paramGroup}>
                 <label className={css.paramLabel}>{screenerParamLabel(currentScreener, p, t)}:</label>
@@ -481,22 +600,29 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
               </div>
             ))}
 
-            <div className={css.paramGroup}>
-              <label className={css.paramLabel}>{t('sv.screener.scanLimit')}:</label>
-              <input
-                type="number"
-                className={css.paramInput}
-                min={SCAN_LIMIT_MIN}
-                max={SCAN_LIMIT_MAX}
-                step={50}
-                disabled={scanning}
-                value={scanLimit}
-                onChange={(e) => {
-                  const numVal = parseFloat(e.target.value)
-                  if (!Number.isNaN(numVal)) handleScanLimitChange(numVal)
-                }}
-              />
-            </div>
+            {effectiveScope === 'pool' ? (
+              <div className={css.paramGroup}>
+                <span className={css.paramLabel}>{t('sv.symbolLabel')}</span>
+                <span className={css.symbolValue}>{poolDisplayText}</span>
+              </div>
+            ) : (
+              <div className={css.paramGroup}>
+                <label className={css.paramLabel}>{t('sv.screener.scanLimit')}:</label>
+                <input
+                  type="number"
+                  className={css.paramInput}
+                  min={SCAN_LIMIT_MIN}
+                  max={SCAN_LIMIT_MAX}
+                  step={50}
+                  disabled={scanning}
+                  value={scanLimit}
+                  onChange={(e) => {
+                    const numVal = parseFloat(e.target.value)
+                    if (!Number.isNaN(numVal)) handleScanLimitChange(numVal)
+                  }}
+                />
+              </div>
+            )}
 
             {scanning ? (
               <button type="button" className={css.runBtn} onClick={handleStop}>
@@ -545,12 +671,16 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
                       <th key={col.key}>{screenerColumnLabel(scanning ? scanScreener! : currentScreener, col, t)}</th>
                     ))}
                     <th>{t('sv.screener.col.reason')}</th>
+                    {stableBridge.focusChartOnTrade !== undefined && <th>{t('sv.trades.col.action')}</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {rows.length === 0 ? (
                     <tr>
-                      <td colSpan={4 + (scanning ? scanScreener : currentScreener)!.columns.length} className={css.tableEmptyCell}>
+                      <td
+                        colSpan={4 + (scanning ? scanScreener : currentScreener)!.columns.length + (stableBridge.focusChartOnTrade !== undefined ? 1 : 0)}
+                        className={css.tableEmptyCell}
+                      >
                         {scanning
                           ? t('sv.screener.scanning')
                           : progress.total > 0 && progress.failed === 0
@@ -559,17 +689,45 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
                       </td>
                     </tr>
                   ) : (
-                    rows.map((row) => (
-                      <tr key={row.symbol}>
-                        <td>{row.symbol}</td>
-                        <td className={css.nameCell}>{row.name ?? '--'}</td>
-                        <td>{fmtPrice(row.price)}</td>
-                        {(scanning ? scanScreener : currentScreener)!.columns.map((col) => (
-                          <td key={col.key}>{formatMetric(row.metrics[col.key] ?? NaN, col.format)}</td>
-                        ))}
-                        <td className={css.reasonCell}>{screenerReason(row, t)}</td>
-                      </tr>
-                    ))
+                    rows.map((row) => {
+                      const canJump = stableBridge.focusChartOnTrade !== undefined
+                      const jump = () => {
+                        stableBridge.focusChartOnTrade?.({
+                          market: row.market,
+                          symbol: row.symbol,
+                          name: row.name,
+                          signalDate: row.date,
+                          entryDate: row.date,
+                        })
+                      }
+                      return (
+                        <tr
+                          key={row.symbol}
+                          className={canJump ? css.tradeRowInteractive : undefined}
+                          title={canJump ? t('sv.trades.jumpHint') : undefined}
+                          onClick={canJump ? jump : undefined}
+                        >
+                          <td>{row.symbol}</td>
+                          <td className={css.nameCell}>{row.name ?? '--'}</td>
+                          <td>{fmtPrice(row.price)}</td>
+                          {(scanning ? scanScreener : currentScreener)!.columns.map((col) => (
+                            <td key={col.key}>{formatMetric(row.metrics[col.key] ?? NaN, col.format)}</td>
+                          ))}
+                          <td className={css.reasonCell}>{screenerReason(row, t)}</td>
+                          {canJump && (
+                            <td>
+                              <button
+                                type="button"
+                                className={css.jumpChartBtn}
+                                onClick={(e) => { e.stopPropagation(); jump() }}
+                              >
+                                {t('sv.trades.jumpChart')}
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      )
+                    })
                   )}
                 </tbody>
               </table>

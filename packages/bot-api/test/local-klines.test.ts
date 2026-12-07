@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Kline } from '@dshtrading/api'
-import { decodeDayFile, forwardAdjust, hasExRightsAfter, isAShareEtf, isAShareStock, joinTail, localDailyKlines, localDailyThrough, missingWeekdays, sinceLastSplit, splitEvents, toKlines } from '../src/local-klines.ts'
+import { decodeDayFile, forwardAdjust, hasExRightsAfter, isAShareEtf, isAShareStock, joinTail, localDailyKlines, localDailyThrough, missingWeekdays, readLocalCnSymbols, sinceLastSplit, splitEvents, toKlines } from '../src/local-klines.ts'
 
 function dayRecord(date: number, open: number, high: number, low: number, close: number, shares: number, amount = 0): Buffer {
   const raw = Buffer.alloc(32)
@@ -283,5 +283,54 @@ describe('日线拼接只接复权基准一致的尾巴', () => {
     expect(hasExRightsAfter([{ date: 20261030 }, { date: 20261104 }], 20261103)).toBe(true)
     expect(hasExRightsAfter([{ date: 20261030 }], 20261103)).toBe(false)
     expect(hasExRightsAfter(null, 20261103)).toBe(false)
+  })
+
+  it('用户运行A股选股时可从本地通达信读取非ST活跃股票名册并按成交额降序排列', async () => {
+    // Given 本机通达信目录含 shs.tnf 简称表及三只日线文件（两只活跃、一只 ST、一只久停牌）
+    const prev = process.env.DSH_TRADING_TDX_DIR
+    const root = await mkdtemp(join(tmpdir(), 'tdx-symbols-'))
+    process.env.DSH_TRADING_TDX_DIR = root
+    try {
+      await mkdir(join(root, 'T0002', 'hq_cache'), { recursive: true })
+      await mkdir(join(root, 'vipdoc', 'sh', 'lday'), { recursive: true })
+      const makeTnfRecord = (code: string, gbkBytes: number[]): Buffer => {
+        const rec = Buffer.alloc(360)
+        rec.write(code, 0, 'ascii')
+        Buffer.from(gbkBytes).copy(rec, 31)
+        return rec
+      }
+      // GBK: 茅台 = c3 a9 cc a8, 国电 = b9 fa b5 e7, *ST某 = 2a 53 54 c4 b3
+      const tnf = Buffer.concat([
+        Buffer.alloc(50),
+        makeTnfRecord('600519', [0xc3, 0xa9, 0xcc, 0xa8]),
+        makeTnfRecord('600795', [0xb9, 0xfa, 0xb5, 0xe7]),
+        makeTnfRecord('600999', [0x2a, 0x53, 0x54, 0xc4, 0xb3]),
+        makeTnfRecord('600001', [0xcd, 0xa3, 0xc5, 0xc6]),
+      ])
+      await writeFile(join(root, 'T0002', 'hq_cache', 'shs.tnf'), tnf)
+
+      const makeBars = (lastDate: number, amount: number): Buffer => {
+        const rows = Array.from({ length: 65 }, (_, i) => dayRecord(20260801 + i, 1000, 1050, 980, 1020, 100000, amount))
+        rows[rows.length - 1] = dayRecord(lastDate, 1000, 1050, 980, 1020, 100000, amount)
+        return Buffer.concat(rows)
+      }
+      await writeFile(join(root, 'vipdoc', 'sh', 'lday', 'sh600519.day'), makeBars(20261204, 5_000_000_000))
+      await writeFile(join(root, 'vipdoc', 'sh', 'lday', 'sh600795.day'), makeBars(20261204, 1_200_000_000))
+      await writeFile(join(root, 'vipdoc', 'sh', 'lday', 'sh600999.day'), makeBars(20261204, 9_000_000_000))
+      await writeFile(join(root, 'vipdoc', 'sh', 'lday', 'sh600001.day'), makeBars(20250101, 8_000_000_000))
+
+      // When 读取本地 A 股选股全集
+      const symbols = await readLocalCnSymbols()
+
+      // Then 自动剔除 ST 与久停牌股票，并按成交额降序返回简称与代码
+      expect(symbols).toEqual([
+        { symbol: '600519.SH', name: '茅台' },
+        { symbol: '600795.SH', name: '国电' },
+      ])
+    } finally {
+      if (prev === undefined) delete process.env.DSH_TRADING_TDX_DIR
+      else process.env.DSH_TRADING_TDX_DIR = prev
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
