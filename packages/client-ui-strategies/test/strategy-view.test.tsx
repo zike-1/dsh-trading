@@ -228,4 +228,51 @@ describe('策略回测过往交易详情与A股联动', () => {
     expect(fetchSymbols).not.toHaveBeenCalled()
     expect(fetchKlines).not.toHaveBeenCalled()
   })
+
+  it('用户当前在图表上选中美股NVDA或港股时切到选股策略运行选股，仍自动扫描A股名册而不报未提供标的全集', async () => {
+    // Given 当前选中标的为美股 NVDA（us 数据源无标的全集返回空数组，cn 返回 A 股名册）。
+    localStorage.clear()
+    const dayMs = 86_400_000
+    const start = Date.parse('2026-03-01T01:30:00Z')
+    const bullBars: Kline[] = Array.from({ length: 140 }, (_, i) => ({
+      openTime: start + i * dayMs,
+      open: 10 + i * 0.2,
+      high: 10.3 + i * 0.2,
+      low: 9.9 + i * 0.2,
+      close: 10.2 + i * 0.2,
+      volume: 2000,
+    }))
+    const fetchKlines = vi.fn().mockResolvedValue(bullBars)
+    const fetchSymbols = vi.fn(async (mkt: string) => {
+      if (mkt === 'cn') {
+        return [{ symbol: '600900.SH', name: '长江电力' }]
+      }
+      return []
+    })
+
+    // When 用户在选中 NVDA 的状态下打开选股策略并点击运行选股。
+    const { getByText, queryByText } = render(
+      <StrategyView
+        t={t}
+        useSelection={(sel) => sel({ instrument: { market: 'us', symbol: 'NVDA', name: '英伟达' } })}
+        bridge={{
+          fetchKlines,
+          fetchCustomStrategies: async () => [],
+          fetchSymbols,
+          subscribeTradingEvents: () => () => {},
+        }}
+      />,
+    )
+    fireEvent.click(getByText('选股策略'))
+    expect(getByText('沪深主板')).toBeTruthy()
+    fireEvent.click(getByText('运行选股'))
+
+    // Then 选股器直接请求 cn 名册并命中长江电力，不请求 us 名册也不报「当前数据源未提供标的全集」。
+    await waitFor(() => {
+      expect(getByText('长江电力')).toBeTruthy()
+    })
+    expect(fetchSymbols).toHaveBeenCalledWith('cn')
+    expect(fetchSymbols).not.toHaveBeenCalledWith('us')
+    expect(queryByText(/当前数据源未提供标的全集/)).toBeNull()
+  })
 })

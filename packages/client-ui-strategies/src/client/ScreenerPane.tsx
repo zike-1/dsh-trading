@@ -277,20 +277,23 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
     return res
   }, [currentScreener, paramsMap])
 
-  const effectiveScope: ScreenerScope = market !== 'cn' && scanScope === 'main' ? 'all' : scanScope
+  // 选股全集默认锚定 A 股（cn）：即使用户当前在图表上点看了美股（如 NVDA）、港股（00700.HK）或黄金，
+  // 沪深主板/全市场选股也始终扫 A 股名册，避免因美/港股数据源无全集名册而误报「未提供标的全集」。
+  const universeMarket = market === 'crypto' ? 'crypto' : 'cn'
+  const effectiveScope: ScreenerScope = universeMarket !== 'cn' && scanScope === 'main' ? 'all' : scanScope
 
   const poolSnapshot = useMemo(() => {
     void poolVersion
-    return stableBridge.getWatchlistPool?.(market) ?? null
-  }, [stableBridge, market, poolVersion])
+    return stableBridge.getWatchlistPool?.(universeMarket) ?? null
+  }, [stableBridge, universeMarket, poolVersion])
 
   const poolDisplayText = useMemo(() => {
-    if (!poolSnapshot) return market.toUpperCase()
+    if (!poolSnapshot) return universeMarket.toUpperCase()
     if (poolSnapshot.kind === 'group' && poolSnapshot.groupName) {
       return t('sv.pool.groupLabel', { name: poolSnapshot.groupName, count: poolSnapshot.items.length })
     }
     return t('sv.pool.watchlistLabel', { count: poolSnapshot.items.length })
-  }, [poolSnapshot, market, t])
+  }, [poolSnapshot, universeMarket, t])
 
   // 同步持久化
   const persist = (next: ScreenerStateStored) => {
@@ -367,7 +370,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
   // 结果表（表头列 + 行数据）必须按同一份定义渲染，否则列错位（2026-09-07 审查）。
   const runIdRef = useRef(0)
   const [scanning, setScanning] = useState(false)
-  const initialCached = currentScreener ? screenerCacheByKey.get(`${market}:${currentScreener.id}`) : undefined
+  const initialCached = currentScreener ? screenerCacheByKey.get(`${universeMarket}:${currentScreener.id}`) : undefined
   const [scanScreener, setScanScreener] = useState<ScreenerDefinition | null>(initialCached?.scanScreener ?? null)
   const [progress, setProgress] = useState(initialCached?.progress ?? { done: 0, total: 0, hits: 0, failed: 0 })
   const [universeSize, setUniverseSize] = useState<number | null>(initialCached?.universeSize ?? null)
@@ -376,7 +379,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
 
   useEffect(() => {
     if (scanning || currentScreener === null) return
-    const cached = screenerCacheByKey.get(`${market}:${currentScreener.id}`)
+    const cached = screenerCacheByKey.get(`${universeMarket}:${currentScreener.id}`)
     if (cached) {
       setScanScreener(cached.scanScreener)
       setProgress(cached.progress)
@@ -391,7 +394,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
       setErrorMsg(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [market, currentScreener?.id])
+  }, [universeMarket, currentScreener?.id])
 
   const handleStop = () => {
     runIdRef.current += 1
@@ -401,7 +404,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
   const handleRun = async () => {
     if (currentScreener === null) return
     const activeScreener = currentScreener
-    const cacheKey = `${market}:${activeScreener.id}`
+    const cacheKey = `${universeMarket}:${activeScreener.id}`
     if (selectedId !== activeScreener.id) {
       setSelectedId(activeScreener.id)
     }
@@ -419,7 +422,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
     try {
       let capped: Array<{ market: string; symbol: string; name?: string }> = []
       if (effectiveScope === 'pool') {
-        const pool = stableBridge.getWatchlistPool?.(market)
+        const pool = stableBridge.getWatchlistPool?.(universeMarket)
         if (!pool || pool.items.length === 0) {
           setErrorMsg(t('sv.pool.empty'))
           setScanning(false)
@@ -434,19 +437,25 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
           setScanning(false)
           return
         }
-        const rawUniverse = await bridge.fetchSymbols(market)
+        let targetMkt = universeMarket
+        let rawUniverse = await bridge.fetchSymbols(targetMkt)
         if (runIdRef.current !== runId) return
+        if ((!rawUniverse || rawUniverse.length === 0) && targetMkt !== 'cn') {
+          targetMkt = 'cn'
+          rawUniverse = await bridge.fetchSymbols('cn')
+          if (runIdRef.current !== runId) return
+        }
         if (!rawUniverse || rawUniverse.length === 0) {
           setErrorMsg(t('sv.screener.noUniverse'))
           setScanning(false)
           return
         }
-        const filtered = effectiveScope === 'main' && market === 'cn'
+        const filtered = scanScope === 'main' && targetMkt === 'cn'
           ? rawUniverse.filter((s) => CN_MAIN_BOARD_RE.test(s.symbol))
           : rawUniverse
         const activeUniverse = filtered.length > 0 ? filtered : rawUniverse
         capped = activeUniverse.slice(0, scanLimit).map((s) => ({
-          market,
+          market: targetMkt,
           symbol: s.symbol,
           ...(s.name ? { name: s.name } : {}),
         }))
@@ -657,7 +666,7 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
           {/* 扫描范围 + 参数 + 扫描池上限 + 运行条 */}
           <div className={css.configBar}>
             <div className={css.horizonSelector} role="tablist">
-              {market === 'cn' && (
+              {universeMarket === 'cn' && (
                 <button
                   type="button"
                   className={css.horizonBtn}

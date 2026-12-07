@@ -361,12 +361,13 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
 
   const selectedInstrument = useSelection ? useSelection((s) => s.instrument) : null
   const [poolVersion, setPoolVersion] = useState(0)
+  const poolMarket = selectedInstrument?.market === 'crypto' ? 'crypto' : 'cn'
 
   const poolSnapshot = useMemo<WatchlistPoolInfo | null>(() => {
     void poolVersion
     if (!stableBridge?.getWatchlistPool) return null
-    return stableBridge.getWatchlistPool(selectedInstrument?.market ?? 'cn')
-  }, [stableBridge, selectedInstrument?.market, poolVersion])
+    return stableBridge.getWatchlistPool(poolMarket)
+  }, [stableBridge, poolMarket, poolVersion])
 
   const activeInst = useMemo(() => {
     if (selectedInstrument) return selectedInstrument
@@ -581,8 +582,8 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
   const runPoolBacktest = async (strat: StrategyDefinition, params: Record<string, number>) => {
     const seq = ++runSeqRef.current
     const pool = stableBridge.getWatchlistPool
-      ? stableBridge.getWatchlistPool(market)
-      : { kind: 'watchlist' as const, items: (await stableBridge.fetchSymbols(market)).slice(0, 30).map((s) => ({ market, symbol: s.symbol, name: s.name })) }
+      ? stableBridge.getWatchlistPool(poolMarket)
+      : { kind: 'watchlist' as const, items: (await stableBridge.fetchSymbols(poolMarket)).slice(0, 30).map((s) => ({ market: poolMarket, symbol: s.symbol, name: s.name })) }
     if (runSeqRef.current !== seq) return
     if (pool.items.length === 0) {
       setErrorMsg(t('sv.pool.empty'))
@@ -669,7 +670,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
       if (selectedId !== strat.id) {
         setSelectedId(strat.id)
       }
-      batchCacheByKey.set(`${market}:${strat.id}`, summary)
+      batchCacheByKey.set(`${poolMarket}:${strat.id}`, summary)
       setBatchResult(summary)
       if (summary.trades.length > 0) {
         stableBridge.publishStrategyResults?.(
@@ -701,11 +702,11 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     if (scope === 'single') {
       void runSingleBacktest(currentStrategy, currentParams)
     } else {
-      setBatchResult(batchCacheByKey.get(`${market}:${currentStrategy.id}`) ?? null)
+      setBatchResult(batchCacheByKey.get(`${poolMarket}:${currentStrategy.id}`) ?? null)
       setErrorMsg(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [section, scope, market, symbol, currentStrategy?.id])
+  }, [section, scope, market, poolMarket, symbol, currentStrategy?.id])
 
   // 挂载与更新单股权益曲线图表（深浅色主题自适应网格色）
   useEffect(() => {
