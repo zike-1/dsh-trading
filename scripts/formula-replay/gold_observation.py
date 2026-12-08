@@ -66,7 +66,9 @@ def freeze(replay, groups, calendar):
     for day in days:
         old = historical.get(day, {})
         candidates = old.get("candidates")
-        if candidates is None and day in timely:
+        if candidates is not None:
+            candidates = [c for c in candidates if c.get("reportStatus") == "kept"]
+        elif day in timely:
             candidates = captured_cohort(groups[day])
         cohorts.append(dict(date=day, candidates=candidates,
                             state=("noReport" if day not in timely else "noAmounts") if candidates is None

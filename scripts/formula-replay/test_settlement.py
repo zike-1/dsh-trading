@@ -86,6 +86,33 @@ class SettlementTest(unittest.TestCase):
             self.assertIsNone(freeze(directory, {}, []))
             self.assertEqual(json.loads(path.read_text()),prior)
 
+    def test_open_observation_strips_dropped_candidates_from_historical_cohorts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = dict(version=1, after="2026-11-22")
+            (directory / "gold-top1-config.json").write_text(json.dumps(cfg))
+            prior = {
+                "version": 2,
+                "after": "2026-11-22",
+                "start": "2026-12-07",
+                "target": 20,
+                "closed": False,
+                "days": [{
+                    "date": "2026-12-07",
+                    "state": "ranked",
+                    "candidates": [
+                        {"code": "600256.SH", "name": "广汇能源", "reportStatus": "dropped", "amount": 1090056270.0},
+                        {"code": "603708.SH", "name": "家家悦", "reportStatus": "kept", "amount": 488787852.0},
+                    ],
+                }],
+            }
+            (directory / "gold-top1-v2.json").write_text(json.dumps(prior), encoding="utf-8")
+            _, _, updated = freeze(directory, {}, ["2026-12-07"])
+            self.assertEqual(
+                updated["days"][0]["candidates"],
+                [{"code": "603708.SH", "name": "家家悦", "reportStatus": "kept", "amount": 488787852.0}],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
