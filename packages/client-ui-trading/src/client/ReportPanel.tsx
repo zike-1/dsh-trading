@@ -144,6 +144,22 @@ function PenetrationSparkline({ series }: { series: Array<{ date: string; penetr
   )
 }
 
+const PENETRATION_GUIDE = [ // i18n-allow
+  '【含义】全市场沪深300场内ETF合计规模 ÷ 沪深300自由流通市值（次日出数，看国家队锁仓水位）。',
+  '• <2.5% 低位吸筹：前期筹码已吐清，多在磨底，别急盼立刻反转',
+  '• 2.5%–3.5% 中性爬坡：托而不举、兜底防崩，缺场外合力时较磨人',
+  '• 3.5%–4.5%+ 高位锁仓：底部坐实近临界点火区（924峰值约5.2%）',
+  '【用法】重点看近5日方向（连升=净申购兜底，高位连降=逢高兑现降温）；搭配活跃市值转多更可靠。',
+].join('\n')
+
+const THERMOMETER_GUIDE = [ // i18n-allow
+  '【含义】四大300ETF当日成交额 ÷ 20日均量，判断当天国家队有没有盘中/尾盘动手干预。',
+  '• <1.2x 常态波动：自然博弈，盘面信号最真实',
+  '• 1.2x–1.5x 温和放量：轻度护盘或做T，先观察',
+  '• ≥1.5x 明显干预 / ≥2.0x 重手护盘：警惕“拉权重、砸中小盘”的指数失真',
+  '【口诀】温度计爆表+活跃市值空头=只托不举，勿追高；看能否连拉抗砸并带动场外跟进。',
+].join('\n')
+
 function ThermometerCard({ thermo, penetration }: {
   thermo: ClientReport['csi300_thermometer']
   penetration: ClientReport['etf_penetration']
@@ -173,11 +189,12 @@ function ThermometerCard({ thermo, penetration }: {
     <div className={ui.card} style={{ marginTop: 8 }} data-dshtrading-thermometer="">
       {hasPen && penetration ? (
         <div data-dshtrading-etf-penetration="">
-          <div className={ui.stockHead}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <div className={`${ui.stockHead} ${ui.hintAnchor}`}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
               <span className={ui.stockName} style={{ fontSize: 13 }}>
                 {`沪深300 ETF穿透率 (T+1)` /* i18n-allow */}
               </span>
+              <ReportHint label={'沪深300 ETF穿透率说明' /* i18n-allow */} text={PENETRATION_GUIDE} />
               {penetration.status ? <span className={penBadgeClass}>{penetration.status}</span> : null}
             </div>
             <span className={ui.px} style={{ fontSize: 15, fontWeight: 700 }}>
@@ -204,9 +221,10 @@ function ThermometerCard({ thermo, penetration }: {
 
       {hasThermo && thermo ? (
         <div style={hasPen ? { marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(148,163,184,0.18)' } : undefined}>
-          <div className={ui.stockHead}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <div className={`${ui.stockHead} ${ui.hintAnchor}`}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
               <span className={ui.stockName} style={{ fontSize: 12.5 }}>{'汪汪队量能温度计 (四大300ETF)' /* i18n-allow */}</span>
+              <ReportHint label={'汪汪队量能温度计说明' /* i18n-allow */} text={THERMOMETER_GUIDE} />
               <span className={badgeClass}>{thermo.status}</span>
             </div>
             <span className={ui.px} style={{ fontSize: 12 }}>

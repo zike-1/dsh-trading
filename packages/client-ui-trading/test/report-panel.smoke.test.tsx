@@ -225,6 +225,10 @@ describe('ReportPanel', () => {
     expect(card.textContent).toContain('924峰值5.2%')
     expect(card.textContent).toContain('184.5亿')
     expect(card.querySelector('svg')).not.toBeNull()
+    const tips = card.querySelectorAll('[role="tooltip"]')
+    expect(tips.length).toBe(2)
+    expect(tips[0]?.textContent).toContain('自由流通市值')
+    expect(tips[1]?.textContent).toContain('20日均量')
   })
 
   it('格式化：收益正负号与交易所后缀', () => {
