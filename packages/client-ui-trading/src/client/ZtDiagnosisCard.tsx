@@ -94,7 +94,7 @@ function b1Text(t: ZtTranslate, view: ClientZtStockView, forming: boolean): stri
 export function diagnosisLines(t: ZtTranslate, item: ClientZtReviewItem, amv: ClientZtAmv | null, forming = false): DiagnosisLine[] {
   const view = item.view
   const b1 = [b1Text(t, view, forming), view.b1_today && view.b1_text].filter(Boolean).join(' · ')
-  return [
+  const lines: DiagnosisLine[] = [
     {
       label: t('zt.label.verdict'),
       value: item.kept ? t('zt.verdictKept', { reasons: item.reasons.join(' · ') || '—' }) : t('zt.verdictDropped', { reason: item.reason }),
@@ -110,6 +110,26 @@ export function diagnosisLines(t: ZtTranslate, item: ClientZtReviewItem, amv: Cl
     { label: t('zt.label.macd'), value: view.macd_veto ? t('zt.macdVeto') : t('zt.none') },
     { label: t('zt.label.amv'), value: amvText(t, amv) },
   ]
+  if (view.b1_flaws && view.b1_flaws.length > 0) {
+    lines.push({
+      label: 'B1瑕疵', // i18n-allow
+      value: `${view.b1_flaws.join(' · ')}${(view.b1_flaw_penalty ?? 0) > 0 ? `（扣${view.b1_flaw_penalty}分）` : ''}`, // i18n-allow
+    })
+  }
+  if (view.dual_stop?.structure_stop !== undefined) {
+    const ds = view.dual_stop
+    lines.push({
+      label: '双硬止损', // i18n-allow
+      value: `结构 ${ds.structure_stop.toFixed(2)} · -7% ${ds.hard_stop_half !== undefined ? ds.hard_stop_half.toFixed(2) : '—'} · -9.5% ${ds.hard_stop_clear !== undefined ? ds.hard_stop_clear.toFixed(2) : '—'}`, // i18n-allow
+    })
+  }
+  if (view.kelly_sizing?.summary) {
+    lines.push({
+      label: '仓位上限', // i18n-allow
+      value: view.kelly_sizing.summary,
+    })
+  }
+  return lines
 }
 
 /** 复制给 Z哥角色的提问：卡片全文（港股带上参考说明）+「直接据此解读，不要再调用工具重算」。 */

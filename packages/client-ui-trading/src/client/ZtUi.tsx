@@ -134,6 +134,9 @@ export interface AmvBar {
   low?: number | undefined
   close: number
   state?: string | undefined
+  ma10?: number | undefined
+  white?: number | undefined
+  yellow?: number | undefined
 }
 
 /** 序列里每根都有开高低收才画 K 线（旧报告只有收盘价）。 */
@@ -142,22 +145,41 @@ export function hasOhlc(points: readonly AmvBar[]): boolean {
 }
 
 /**
- * 活跃市值日 K 线（2026-11-05）：红涨绿跌的蜡烛，背景按当天多空状态铺浅红 / 浅绿；
- * 没有开高低收（旧报告）时退回按多空着色的折线。
+ * 活跃市值日 K 线（2026-11-05）：红涨绿跌的蜡烛，背景按当天多空状态铺浅红 / 浅绿，
+ * 叠加 MA10（虚蓝）与 0AMV 自身黄白双线；没有开高低收（旧报告）时退回按多空着色的折线。
  */
 export function AmvKline({ points }: { points: readonly AmvBar[] }): ReactElement | null {
   if (!hasOhlc(points)) return <Sparkline points={points} />
   const width = 300
   const height = 96
   const padY = 5
-  const lo = Math.min(...points.map(p => p.low!))
-  const hi = Math.max(...points.map(p => p.high!))
+  const allVals: number[] = []
+  for (const p of points) {
+    allVals.push(p.low!, p.high!)
+    if (p.ma10 !== undefined && Number.isFinite(p.ma10) && p.ma10 > 0) allVals.push(p.ma10)
+    if (p.white !== undefined && Number.isFinite(p.white) && p.white > 0) allVals.push(p.white)
+    if (p.yellow !== undefined && Number.isFinite(p.yellow) && p.yellow > 0) allVals.push(p.yellow)
+  }
+  const lo = Math.min(...allVals)
+  const hi = Math.max(...allVals)
   const span = hi - lo || 1
   const step = width / points.length
   const body = Math.max(1, step * 0.62)
   const y = (v: number): number => padY + ((hi - v) / span) * (height - padY * 2)
   const up = 'var(--dsw-futu-up, #e8384f)'
   const down = 'var(--dsw-futu-down, #1aa260)'
+  const overlayLine = (key: 'ma10' | 'white' | 'yellow'): string =>
+    points
+      .map((p, i) => {
+        const val = p[key]
+        if (val === undefined || !Number.isFinite(val) || val <= 0) return null
+        return `${(i * step + step / 2).toFixed(1)},${y(val).toFixed(1)}`
+      })
+      .filter((item): item is string => item !== null)
+      .join(' ')
+  const yellowPts = overlayLine('yellow')
+  const whitePts = overlayLine('white')
+  const ma10Pts = overlayLine('ma10')
   return (
     <svg className={ui.kline} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label="AMV">
       {points.map((p, i) => {
@@ -178,6 +200,9 @@ export function AmvKline({ points }: { points: readonly AmvBar[] }): ReactElemen
           </g>
         )
       })}
+      {yellowPts.includes(' ') ? <polyline points={yellowPts} fill="none" stroke="#d97706" strokeWidth={1.2} vectorEffect="non-scaling-stroke" /> : null}
+      {whitePts.includes(' ') ? <polyline points={whitePts} fill="none" stroke="#94a3b8" strokeWidth={1.2} vectorEffect="non-scaling-stroke" /> : null}
+      {ma10Pts.includes(' ') ? <polyline points={ma10Pts} fill="none" stroke="#3b82f6" strokeWidth={1.2} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" /> : null}
     </svg>
   )
 }

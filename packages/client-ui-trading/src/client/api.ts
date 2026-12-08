@@ -525,6 +525,36 @@ export interface ClientZtStockView {
   line?: string
   white?: number
   yellow?: number
+  weekly_b1_today?: string
+  weekly_b1_text?: string
+  weekly_b1_streak?: number
+  weekly_white?: number
+  weekly_yellow?: number
+  b1_flaws?: string[]
+  b1_flaw_penalty?: number
+  effective_b1_score?: number
+  industry_code?: string
+  industry_name?: string
+  sector_breadth_pct?: number | null
+  sector_mf_5d_yi?: number | null
+  sector_tier?: string
+  is_sector_leader?: boolean
+  dual_stop?: {
+    key_bar_kind?: string
+    structure_stop?: number
+    structure_stop_pct?: number
+    hard_stop_half?: number
+    hard_stop_clear?: number
+    primary_stop?: number
+    primary_stop_pct?: number
+    breached?: string[]
+  }
+  kelly_sizing?: {
+    suggested_cap_pct?: number
+    half_kelly_pct?: number
+    table_fee_cap_pct?: number
+    summary?: string
+  }
 }
 
 export interface ClientZtReviewItem {
@@ -628,18 +658,74 @@ export interface ClientReport {
   data_date?: string
   generated_at?: string
   backfilled?: boolean
-  dsh_sync?: { ok?: boolean; error?: string }
+  dsh_sync?: { ok?: boolean; error?: string; gated?: boolean; gate_reason?: string }
   behind_days?: number | null
   amv?: {
     date?: string; state?: string; since?: string; days_in_state?: number; pct_chg?: number; bull_at?: number | null; bear_at?: number | null
-    series?: Array<{ date: string; close: number; open?: number; high?: number; low?: number; state?: string }>
+    ma10?: number | null; above_ma10?: boolean; dist_ma10_pct?: number | null
+    white?: number | null; yellow?: number | null; line_position?: string
+    upper_shadow_warning?: boolean; gate_level?: string; gate_hint?: string; warnings?: string[]
+    series?: Array<{ date: string; close: number; open?: number; high?: number; low?: number; state?: string; ma10?: number; white?: number; yellow?: number }>
   } | null
   amv_behind?: boolean
+  csi300_thermometer?: {
+    trade_date?: string
+    status?: string
+    level?: string
+    today_amount_yi?: number
+    avg20_amount_yi?: number
+    vol_ratio?: number
+    vol_ratio_3d?: number
+    hint?: string
+    etfs?: Array<{ code: string; name?: string; amount_yi: number; vol_ratio: number }>
+  } | null
+  etf_penetration?: {
+    trade_date?: string
+    penetration_pct?: number
+    delta_pct?: number | null
+    delta_5d_pct?: number | null
+    etf_total_aum_yi?: number
+    aum_delta_yi?: number | null
+    top4_aum_yi?: number
+    index_close?: number
+    index_free_float_yi?: number
+    etf_count?: number
+    benchmark_924_pct?: number
+    ratio_to_924_pct?: number
+    level?: string
+    status?: string
+    hint?: string
+    series?: Array<{ date: string; penetration_pct: number; etf_total_aum_yi?: number; index_close?: number }>
+  } | null
+  sector_breadth?: {
+    as_of?: string
+    total_sectors?: number
+    sectors?: Array<{
+      industry_code?: string
+      industry_name: string
+      member_count?: number
+      bull_count?: number
+      white_above_yellow_ratio: number
+      mf_5d_net_yi?: number | null
+      pick_count?: number
+      tier?: string
+      leaders?: Array<{ code: string; name: string }>
+    }>
+    pick_clusters?: Array<{
+      industry_code?: string
+      industry_name: string
+      white_above_yellow_ratio?: number | null
+      mf_5d_net_yi?: number | null
+      tier?: string
+      codes: string[]
+      names?: string[]
+    }>
+  } | null
   holdings?: Array<ClientZtStockView & { code: string; name?: string; sells_today?: string[] }>
   blocks?: Array<{ name: string; formula?: string; known?: boolean; count?: number }>
   picks?: Array<ClientZtStockView & { code: string; name?: string; sources?: string[]; reasons?: string[] }>
   dropped?: Array<{ code: string; name?: string; sources?: string[]; reason?: string }>
-  dividend?: { total?: number; failed?: number; white_above_yellow?: boolean; b1?: Array<ClientZtStockView & { code: string; name?: string }> } | null
+  dividend?: { total?: number; failed?: number; white_above_yellow?: boolean; timeframe?: string; b1?: Array<ClientZtStockView & { code: string; name?: string }> } | null
   follow_up?: { summary?: Record<string, { count?: number; avg?: number; win_rate?: number; avg_excess?: number }> }
   rules?: { exclude?: string; add?: string; amv?: string }
 }

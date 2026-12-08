@@ -70,14 +70,201 @@ function Section({ title, count, hint, children }: { title: string; count?: stri
 function AmvCard({ t, amv, behind }: { t: ReportTranslate; amv: ClientReport['amv']; behind: boolean }) {
   if (!amv?.state) return <div className={`${ui.card} ${ui.empty}`}>{t('report.amvMissing')}</div>
   const bull = amv.state.toUpperCase() === 'BULL'
+  const gateBadge = amv.gate_level === 'OPEN'
+    ? <span className={`${ui.tag} ${ui.tagBuy}`}>{'闸门开放' /* i18n-allow */}</span>
+    : amv.gate_level === 'CAUTION'
+      ? <span className={`${ui.tag} ${ui.tagWarn}`}>{'谨慎多头' /* i18n-allow */}</span>
+      : amv.gate_level === 'CLOSED'
+        ? <span className={`${ui.tag} ${ui.tagSell}`}>{'空头禁推' /* i18n-allow */}</span>
+        : null
+  const techParts: string[] = []
+  if (amv.ma10 !== undefined && amv.ma10 !== null && Number.isFinite(amv.ma10)) {
+    const label = amv.above_ma10 ? '站上MA10' : 'MA10下方' // i18n-allow
+    const dist = amv.dist_ma10_pct !== undefined && amv.dist_ma10_pct !== null ? `(${amv.dist_ma10_pct > 0 ? '+' : ''}${amv.dist_ma10_pct.toFixed(1)}%)` : ''
+    techParts.push(`${label}${dist}`)
+  }
+  if (amv.line_position && amv.line_position !== '数据不足') { // i18n-allow
+    techParts.push(`双线:${amv.line_position}`) // i18n-allow
+  }
+  const hasOverlay = (amv.series ?? []).some(p => p.ma10 !== undefined && p.ma10 > 0)
   return (
     <div className={ui.card} role="group" aria-label={t('report.amvTitle')}>
       <div className={ui.amvSummary}>
         <span className={`${ui.state} ${bull ? ui.stateBull : ui.stateBear}`}>{bull ? t('report.stateBull') : t('report.stateBear')}</span>
+        {gateBadge}
         <span>{t('report.amvMeta', { days: amv.days_in_state ?? '—', since: amv.since ?? '—' })} <b className={signClass(amv.pct_chg)}>{pct(amv.pct_chg)}</b></span>
       </div>
+      {techParts.length > 0 ? <div className={ui.lead} style={{ margin: 0 }}>{techParts.join(' · ')}</div> : null}
       {amv.series !== undefined && amv.series.length >= 2 ? <AmvKline points={amv.series} /> : null}
+      {hasOverlay ? <div className={ui.muted} style={{ fontSize: 11, textAlign: 'right' }}>{'虚蓝=MA10 · 灰=白线 · 橙=黄线' /* i18n-allow */}</div> : null}
+      {(amv.warnings ?? []).map((warn, idx) => <div key={idx} className={ui.note}>⚠ {warn}</div>)}
       {behind ? <div className={ui.note}>{t('report.amvBehind')}</div> : null}
+    </div>
+  )
+}
+
+function PenetrationSparkline({ series }: { series: Array<{ date: string; penetration_pct: number }> }) {
+  if (series.length < 2) return null
+  const width = 260
+  const height = 42
+  const padX = 4
+  const padY = 6
+  const vals = series.map(p => p.penetration_pct)
+  const lo = Math.min(...vals)
+  const hi = Math.max(...vals)
+  const span = hi - lo || 0.1
+  const step = (width - padX * 2) / (series.length - 1)
+  const coords = vals.map((v, i) => [
+    padX + i * step,
+    height - padY - ((v - lo) / span) * (height - padY * 2),
+  ] as const)
+  const pts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+  const area = `${coords[0]![0].toFixed(1)},${(height - padY).toFixed(1)} ${pts} ${coords[coords.length - 1]![0].toFixed(1)},${(height - padY).toFixed(1)}`
+  const [lx, ly] = coords[coords.length - 1]!
+  const first = series[0]!
+  const last = series[series.length - 1]!
+  return (
+    <div style={{ marginTop: 6 }}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        style={{ width: '100%', height: 42, display: 'block' }}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={'沪深300 ETF 穿透率走势' /* i18n-allow */}
+      >
+        <polygon points={area} fill="rgba(59,130,246,0.14)" />
+        <polyline fill="none" stroke="#3b82f6" strokeWidth="1.8" points={pts} />
+        <circle cx={lx} cy={ly} r="2.8" fill="#3b82f6" />
+      </svg>
+      <div className={ui.muted} style={{ fontSize: 10.5, display: 'flex', justifyContent: 'space-between' }}>
+        <span>{`${first.date.slice(5)} ${first.penetration_pct.toFixed(2)}%`}</span>
+        <span>{`${last.date.slice(5)} ${last.penetration_pct.toFixed(2)}%`}</span>
+      </div>
+    </div>
+  )
+}
+
+function ThermometerCard({ thermo, penetration }: {
+  thermo: ClientReport['csi300_thermometer']
+  penetration: ClientReport['etf_penetration']
+}) {
+  const hasPen = penetration?.penetration_pct !== undefined && penetration.penetration_pct !== null
+  const hasThermo = Boolean(thermo?.status)
+  if (!hasPen && !hasThermo) return null
+
+  const badgeClass = thermo?.level === 'HIGH' || thermo?.level === 'ELEVATED'
+    ? `${ui.tag} ${ui.tagWarn}`
+    : thermo?.level === 'WARM'
+      ? `${ui.tag} ${ui.tagSrc}`
+      : ui.tag!
+
+  const penBadgeClass = penetration?.level === 'HIGH'
+    ? `${ui.tag} ${ui.tagSell}`
+    : penetration?.level === 'ELEVATED'
+      ? `${ui.tag} ${ui.tagWarn}`
+      : penetration?.level === 'NORMAL'
+        ? `${ui.tag} ${ui.tagSrc}`
+        : `${ui.tag} ${ui.tagBuy}`
+
+  const fmtDelta = (v: number | null | undefined, label: string) =>
+    v !== undefined && v !== null ? `${label}${v >= 0 ? '+' : ''}${v.toFixed(2)}pct` : ''
+
+  return (
+    <div className={ui.card} style={{ marginTop: 8 }} data-dshtrading-thermometer="">
+      {hasPen && penetration ? (
+        <div data-dshtrading-etf-penetration="">
+          <div className={ui.stockHead}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span className={ui.stockName} style={{ fontSize: 13 }}>
+                {`沪深300 ETF穿透率 (T+1)` /* i18n-allow */}
+              </span>
+              {penetration.status ? <span className={penBadgeClass}>{penetration.status}</span> : null}
+            </div>
+            <span className={ui.px} style={{ fontSize: 15, fontWeight: 700 }}>
+              {`${penetration.penetration_pct!.toFixed(2)}%`}
+            </span>
+          </div>
+          <div className={ui.muted} style={{ fontSize: 11, marginTop: 3 }}>
+            {[
+              penetration.trade_date ? `${penetration.trade_date}` : '',
+              fmtDelta(penetration.delta_pct, '日' /* i18n-allow */),
+              fmtDelta(penetration.delta_5d_pct, '5日' /* i18n-allow */),
+              penetration.benchmark_924_pct ? `924峰值${penetration.benchmark_924_pct.toFixed(1)}%` : '', // i18n-allow
+              penetration.etf_total_aum_yi ? `${Math.round(penetration.etf_total_aum_yi)}亿` : '', // i18n-allow
+            ].filter(Boolean).join(' · ')}
+          </div>
+          {penetration.series && penetration.series.length >= 2 ? (
+            <PenetrationSparkline series={penetration.series} />
+          ) : null}
+          {penetration.hint ? (
+            <div className={ui.muted} style={{ fontSize: 11.5, marginTop: 4 }}>{penetration.hint}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {hasThermo && thermo ? (
+        <div style={hasPen ? { marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(148,163,184,0.18)' } : undefined}>
+          <div className={ui.stockHead}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span className={ui.stockName} style={{ fontSize: 12.5 }}>{'汪汪队量能温度计 (四大300ETF)' /* i18n-allow */}</span>
+              <span className={badgeClass}>{thermo.status}</span>
+            </div>
+            <span className={ui.px} style={{ fontSize: 12 }}>
+              {thermo.today_amount_yi !== undefined ? `${thermo.today_amount_yi.toFixed(1)}亿` : '—' /* i18n-allow */}
+              {thermo.vol_ratio !== undefined ? ` · ${thermo.vol_ratio.toFixed(2)}x` : ''}
+            </span>
+          </div>
+          {thermo.hint ? <div className={ui.muted} style={{ fontSize: 11.5, marginTop: 2 }}>{thermo.hint}</div> : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function SectorBreadthBlock({ breadth }: { breadth: ClientReport['sector_breadth'] }) {
+  const sectors = breadth?.sectors ?? []
+  const clusters = breadth?.pick_clusters ?? []
+  if (sectors.length === 0 && clusters.length === 0) return null
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }} data-dshtrading-sector-breadth="">
+      {clusters.length > 0 ? (
+        <div className={ui.tags}>
+          {clusters.slice(0, 6).map(c => {
+            const br = c.white_above_yellow_ratio !== undefined && c.white_above_yellow_ratio !== null ? ` ${c.white_above_yellow_ratio.toFixed(0)}%` : ''
+            const cls = c.tier === '主线板块' ? `${ui.tag} ${ui.tagBuy}` : c.tier === '次主线/轮动' ? `${ui.tag} ${ui.tagSrc}` : ui.tag! // i18n-allow
+            return <span key={c.industry_name} className={cls}>{`${c.industry_name} ${c.codes.length}只${br}` /* i18n-allow */}</span>
+          })}
+        </div>
+      ) : null}
+      {sectors.length > 0 ? (
+        <details className={ui.card} style={{ padding: '6px 10px' }}>
+          <summary className={ui.lead} style={{ cursor: 'pointer', margin: 0 }}>
+            {`主线板块多头宽度 Top ${Math.min(10, sectors.length)}（点击展开）` /* i18n-allow */}
+          </summary>
+          <table className={ui.table} style={{ marginTop: 6 }}>
+            <thead>
+              <tr>
+                <th>{'行业' /* i18n-allow */}</th>
+                <th>{'多头宽度' /* i18n-allow */}</th>
+                <th>{'5日主力' /* i18n-allow */}</th>
+                <th>{'中军' /* i18n-allow */}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sectors.slice(0, 10).map(s => (
+                <tr key={s.industry_name}>
+                  <td>{s.industry_name}</td>
+                  <td>{s.white_above_yellow_ratio.toFixed(1)}%</td>
+                  <td className={signClass(s.mf_5d_net_yi)}>
+                    {s.mf_5d_net_yi !== undefined && s.mf_5d_net_yi !== null ? `${s.mf_5d_net_yi > 0 ? '+' : ''}${s.mf_5d_net_yi.toFixed(1)}亿` : '—' /* i18n-allow */}
+                  </td>
+                  <td className={ui.muted}>{(s.leaders ?? []).slice(0, 2).map(l => l.name).join('、') || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      ) : null}
     </div>
   )
 }
@@ -171,6 +358,7 @@ export function ReportView({ t, report, published, observation, observationNotic
       {report.behind_days ? <div className={ui.note}>{t('report.behind', { days: report.behind_days })}</div> : null}
 
       <AmvCard t={t} amv={report.amv} behind={report.amv_behind === true} />
+      <ThermometerCard thermo={report.csi300_thermometer} penetration={report.etf_penetration} />
 
       <Section title={t('report.holdingsTitle')} count={t('report.countStocks', { count: holdings.length })} hint={t('report.holdingsLead')}>
         {holdings.length === 0 ? <div className={ui.empty}>{t('report.empty')}</div> : (
@@ -213,6 +401,14 @@ export function ReportView({ t, report, published, observation, observationNotic
                         {today.length === 0 && earlier.length === 0 ? <span className={ui.muted}>{t('zt.none')}</span> : null}
                       </span>
                     </div>
+                    {item.dual_stop?.structure_stop !== undefined ? (
+                      <div className={ui.row}>
+                        <span className={ui.k}>{'止损' /* i18n-allow */}</span>
+                        <span className={`${ui.v} ${ui.muted}`}>
+                          {`结构 ${formatPrice(item.dual_stop.structure_stop)} · -7% ${item.dual_stop.hard_stop_half !== undefined ? formatPrice(item.dual_stop.hard_stop_half) : '—'} · -9.5% ${item.dual_stop.hard_stop_clear !== undefined ? formatPrice(item.dual_stop.hard_stop_clear) : '—'}` /* i18n-allow */}
+                        </span>
+                      </div>
+                    ) : null}
                     <div className={ui.row}><span className={ui.k}>BOLL</span><span className={`${ui.v} ${ui.muted}`}>{t('zt.bollValue', { day: item.boll_day ?? '—', week: item.boll_week ?? '—' })}</span></div>
                   </div>
                 </details>
@@ -224,6 +420,12 @@ export function ReportView({ t, report, published, observation, observationNotic
 
       <Section title={t('report.picksTitle')} count={unpublished ? undefined : t('report.countStocks', { count: picks.length })}
         hint={[t('report.picksLead'), report.rules?.exclude ? t('report.rules', { rules: report.rules.exclude }) : '', t('report.disclaimer')].filter(Boolean).join('\n')}>
+        {report.dsh_sync?.gated ? (
+          <div className={ui.note}>
+            🔒 {report.dsh_sync.gate_reason || '活跃市值空头区间，硬闸门已拦截推送并清空工作台今日选股' /* i18n-allow */}
+          </div>
+        ) : null}
+        <SectorBreadthBlock breadth={report.sector_breadth} />
         {!unpublished && (report.blocks?.length ?? 0) > 0 ? (() => {
           const summary = (report.blocks ?? [])
             .filter(b => b.known !== false && typeof b.name === 'string' && b.name !== '')
@@ -237,12 +439,32 @@ export function ReportView({ t, report, published, observation, observationNotic
         })() : null}
         {unpublished ? <div className={ui.note}>{t('report.unpublished')}</div> : picks.length === 0 ? <div className={ui.empty}>{t('report.empty')}</div> : (
           <div className={ui.cards}>
-            {picks.map(item => (
-              <div key={item.code} className={`${ui.card} ${ui.clickable}`} role="button" tabIndex={0} onClick={() => { open(item.code, item.name) }}>
-                <StockHead name={item.name ?? ''} code={item.code} close={item.close} pctChg={item.pct_chg} />
-                <div className={ui.tags}>{(item.reasons ?? []).map(reason => <span key={reason} className={reasonTagClass(reason)}>{reason}</span>)}</div>
-              </div>
-            ))}
+            {picks.map(item => {
+              const ind = item.industry_name || item.industry || ''
+              const br = item.sector_breadth_pct !== undefined && item.sector_breadth_pct !== null ? ` ${item.sector_breadth_pct.toFixed(0)}%` : ''
+              const ds = item.dual_stop
+              const ks = item.kelly_sizing
+              const footerParts: string[] = []
+              if (ds?.structure_stop !== undefined) {
+                footerParts.push(`止损 ${formatPrice(ds.structure_stop)} / -7% ${ds.hard_stop_half !== undefined ? formatPrice(ds.hard_stop_half) : '—'} / -9.5% ${ds.hard_stop_clear !== undefined ? formatPrice(ds.hard_stop_clear) : '—'}`) // i18n-allow
+              }
+              if (ks?.suggested_cap_pct !== undefined) {
+                footerParts.push(`仓位上限 ${ks.suggested_cap_pct.toFixed(1)}%`) // i18n-allow
+              }
+              return (
+                <div key={item.code} className={`${ui.card} ${ui.clickable}`} role="button" tabIndex={0} onClick={() => { open(item.code, item.name) }}>
+                  <StockHead name={item.name ?? ''} code={item.code} close={item.close} pctChg={item.pct_chg} />
+                  <div className={ui.tags}>
+                    {ind ? <span className={ui.tag}>{`${ind}${br}`}</span> : null}
+                    {item.is_sector_leader ? <span className={`${ui.tag} ${ui.tagSrc}`}>{'中军' /* i18n-allow */}</span> : null}
+                    {(item.reasons ?? []).map(reason => <span key={reason} className={reasonTagClass(reason)}>{reason}</span>)}
+                    {(item.b1_flaws ?? []).map(flaw => <span key={flaw} className={`${ui.tag} ${ui.tagWarn}`}>⚠ {flaw}</span>)}
+                    {(item.b1_flaw_penalty ?? 0) > 0 ? <span className={`${ui.tag} ${ui.tagSell}`}>{`扣${item.b1_flaw_penalty}分` /* i18n-allow */}</span> : null}
+                  </div>
+                  {footerParts.length > 0 ? <div className={ui.muted} style={{ fontSize: 11.5 }}>{footerParts.join(' · ')}</div> : null}
+                </div>
+              )
+            })}
           </div>
         )}
         {!unpublished && dropped.length > 0 ? (
@@ -266,22 +488,34 @@ export function ReportView({ t, report, published, observation, observationNotic
           </Section>
         ) : null}
 
-      <Section title={t('report.dividendTitle')} count={t('report.dividendCount', { count: dividend.length, total: report.dividend?.total ?? 0 })} hint={t(dividendTrendFilter ? 'report.dividendTrendLead' : 'report.dividendLead')}>
-        {dividend.length === 0 ? <div className={ui.empty}>{t(dividendTrendFilter ? 'report.dividendTrendEmpty' : 'report.dividendEmpty')}</div> : (
-          <div className={ui.cards}>
-            {dividend.map(item => (
-              <div key={item.code} className={`${ui.card} ${ui.clickable}`} role="button" tabIndex={0} onClick={() => { open(item.code, item.name) }}>
-                <StockHead name={item.name ?? ''} code={item.code} close={item.close} pctChg={item.pct_chg} />
-                <div className={ui.tags}>
-                  {item.industry ? <span className={ui.tag}>{item.industry}</span> : null}
-                  <span className={`${ui.tag} ${ui.tagBuy}`}>{(item.b1_streak ?? 0) > 1 ? t('report.b1Streak', { n: item.b1_streak }) : (item.b1_text || item.b1_today)}</span>
-                  {item.brick ? <span className={ui.tag}>{item.brick}</span> : null}
-                </div>
+      {(() => {
+        const weeklyDiv = report.dividend?.timeframe === 'weekly'
+        const divTitle = weeklyDiv ? '红利组 · 周线B1' : t('report.dividendTitle') // i18n-allow
+        const divHint = weeklyDiv ? '电力、银行、保险按周线白>黄且出现周线 B1 筛选' : t(dividendTrendFilter ? 'report.dividendTrendLead' : 'report.dividendLead') // i18n-allow
+        const divEmpty = weeklyDiv ? '本周没有符合条件的红利组周线 B1。' : t(dividendTrendFilter ? 'report.dividendTrendEmpty' : 'report.dividendEmpty') // i18n-allow
+        return (
+          <Section title={divTitle} count={t('report.dividendCount', { count: dividend.length, total: report.dividend?.total ?? 0 })} hint={divHint}>
+            {dividend.length === 0 ? <div className={ui.empty}>{divEmpty}</div> : (
+              <div className={ui.cards}>
+                {dividend.map(item => (
+                  <div key={item.code} className={`${ui.card} ${ui.clickable}`} role="button" tabIndex={0} onClick={() => { open(item.code, item.name) }}>
+                    <StockHead name={item.name ?? ''} code={item.code} close={item.close} pctChg={item.pct_chg} />
+                    <div className={ui.tags}>
+                      {item.industry ? <span className={ui.tag}>{item.industry}</span> : null}
+                      <span className={`${ui.tag} ${ui.tagBuy}`}>
+                        {weeklyDiv
+                          ? ((item.weekly_b1_streak ?? 0) > 1 ? `连续${item.weekly_b1_streak}周B1` : (item.weekly_b1_text || item.weekly_b1_today || '周B1')) // i18n-allow
+                          : ((item.b1_streak ?? 0) > 1 ? t('report.b1Streak', { n: item.b1_streak }) : (item.b1_text || item.b1_today))}
+                      </span>
+                      {item.brick ? <span className={ui.tag}>{item.brick}</span> : null}
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        )}
-      </Section>
+            )}
+          </Section>
+        )
+      })()}
 
       <Section title={t('report.followTitle')} hint={t('report.followLead')}>
         {follow.length === 0 ? <div className={ui.empty}>{t('report.followEmpty')}</div> : follow.map(([n, row]) => (

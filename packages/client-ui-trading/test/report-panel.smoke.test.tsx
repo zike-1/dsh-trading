@@ -184,6 +184,49 @@ describe('ReportPanel', () => {
     expect(obsCard!.textContent).not.toContain('广汇能源')
   })
 
+  it('展示沪深300 ETF穿透率与近几日走势折线图', async () => {
+    net.days = { available: true, days: ['2026-12-07'] }
+    net.day = {
+      available: true,
+      date: '2026-12-07',
+      report: {
+        ...report,
+        date: '2026-12-07',
+        data_date: '20261207',
+        etf_penetration: {
+          trade_date: '2026-12-07',
+          penetration_pct: 2.7,
+          delta_pct: 0.02,
+          delta_5d_pct: 0.11,
+          etf_total_aum_yi: 6117.5,
+          benchmark_924_pct: 5.2,
+          level: 'NORMAL',
+          status: '中性常态区',
+          hint: '约为 924 峰值的一半左右',
+          series: [
+            { date: '2026-12-04', penetration_pct: 2.68 },
+            { date: '2026-12-07', penetration_pct: 2.7 },
+          ],
+        },
+        csi300_thermometer: {
+          status: '常态波动',
+          level: 'NORMAL',
+          today_amount_yi: 184.5,
+          vol_ratio: 0.65,
+          hint: '量能正常',
+        },
+      },
+    }
+    const { container } = render(<ReportPanel t={t} onClose={() => {}} />)
+    await waitFor(() => expect(container.querySelector('[data-dshtrading-etf-penetration]')).not.toBeNull())
+    const card = container.querySelector('[data-dshtrading-thermometer]')!
+    expect(card.textContent).toContain('2.70%')
+    expect(card.textContent).toContain('中性常态区')
+    expect(card.textContent).toContain('924峰值5.2%')
+    expect(card.textContent).toContain('184.5亿')
+    expect(card.querySelector('svg')).not.toBeNull()
+  })
+
   it('格式化：收益正负号与交易所后缀', () => {
     expect(pct(1.234)).toBe('+1.23%')
     expect(pct(-0.5)).toBe('-0.50%')
