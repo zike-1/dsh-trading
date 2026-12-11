@@ -43,12 +43,15 @@ export function diagnosisHeader(t: ZtTranslate, item: ClientZtReviewItem, formin
 
 function amvText(t: ZtTranslate, amv: ClientZtAmv | null): string {
   if (!amv?.state) return t('zt.none')
-  return t('zt.amvState', {
+  const base = t('zt.amvState', {
     state: amv.state.toUpperCase() === 'BULL' ? t('amv.bull') : t('amv.bear'),
     days: amv.days_in_state ?? '—',
     since: amv.since ?? '—',
     date: amv.date ?? '—',
   })
+  return amv.macd_phase && amv.macd_phase_code !== 'INSUFFICIENT'
+    ? `${base} · MACD:${amv.macd_phase}`
+    : base
 }
 
 function priceLines(t: ZtTranslate, view: ClientZtStockView, forming = false): string[] {
@@ -110,6 +113,24 @@ export function diagnosisLines(t: ZtTranslate, item: ClientZtReviewItem, amv: Cl
     { label: t('zt.label.macd'), value: view.macd_veto ? t('zt.macdVeto') : t('zt.none') },
     { label: t('zt.label.amv'), value: amvText(t, amv) },
   ]
+  if (view.ma240_pressure) {
+    lines.push({
+      label: '年线压制', // i18n-allow
+      value: `⚠ ${view.ma240_pressure}`,
+    })
+  } else if (view.ma240 !== undefined && view.ma240 > 0 && view.ma240_dist_pct !== undefined && view.ma240_dist_pct !== null) {
+    lines.push({
+      label: '年线参考', // i18n-allow
+      value: `MA240 ${Number(view.ma240.toFixed(3))}（距年线 ${view.ma240_dist_pct >= 0 ? '+' : ''}${view.ma240_dist_pct.toFixed(1)}%）`, // i18n-allow
+    })
+  }
+  const bearB2Reason = view.b2_disabled_reason || (amv?.state?.toUpperCase() === 'BEAR' ? '0AMV空头区间，按纪律禁用B2（仅防守或极小仓低吸）' : '') // i18n-allow
+  if (bearB2Reason) {
+    lines.push({
+      label: '空头纪律', // i18n-allow
+      value: `🚫 ${bearB2Reason}`,
+    })
+  }
   if (view.b1_flaws && view.b1_flaws.length > 0) {
     lines.push({
       label: 'B1瑕疵', // i18n-allow
@@ -428,6 +449,17 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, targetDate, chartB
                 {t('zt.amvChip', { state: amvBull ? t('amv.bull') : t('amv.bear'), days: amv.days_in_state ?? '—' })}
               </span>
             ) : null}
+            {amv?.macd_phase && amv.macd_phase_code !== 'INSUFFICIENT' ? (
+              <span className={`${ui.tag} ${amv.macd_phase_code === 'BULL_SECOND_CROSS' ? ui.tagBuy : amv.macd_phase_code === 'BELOW_ZERO_BEAR' ? ui.tagSell : ui.tagWarn}`}>
+                {`MACD:${amv.macd_phase}` /* i18n-allow */}
+              </span>
+            ) : null}
+            {view.ma240_pressure ? (
+              <span className={`${ui.tag} ${ui.tagWarn}`}>{`⚠ 年线压制` /* i18n-allow */}</span>
+            ) : null}
+            {(!hk && (view.b2_disabled_reason || amv?.state?.toUpperCase() === 'BEAR')) ? (
+              <span className={`${ui.tag} ${ui.tagSell}`}>{`空头禁B2` /* i18n-allow */}</span>
+            ) : null}
           </div>
           {targetMode ? <div className={ui.note}>{t('zt.historicalTarget', { date: isoDate(view.as_of || targetDate) })}</div> : null}
           {historical ? <div className={ui.note}>{t('zt.historicalView', { date: isoDate(chartDate) })}</div> : null}
@@ -459,6 +491,20 @@ export function ZtDiagnosisCard({ t, symbol, name, chartDate, targetDate, chartB
             ) : null}
             {view.macd_veto ? (
               <div className={ui.row}><span className={ui.k}>MACD</span><span className={ui.v}><span className={`${ui.tag} ${ui.tagSell}`}>{t('zt.macdVeto')}</span></span></div>
+            ) : null}
+            {view.ma240_pressure ? (
+              <div className={ui.row}><span className={ui.k}>{'年线压力' /* i18n-allow */}</span><span className={ui.v}><span className={`${ui.tag} ${ui.tagWarn}`}>⚠ {view.ma240_pressure}</span></span></div>
+            ) : (view.ma240 !== undefined && view.ma240 > 0 && view.ma240_dist_pct !== undefined && view.ma240_dist_pct !== null) ? (
+              <div className={ui.row}><span className={ui.k}>{'年线MA240' /* i18n-allow */}</span><span className={`${ui.v} ${ui.muted}`}>{`${Number(view.ma240.toFixed(3))}（${view.ma240_dist_pct >= 0 ? '+' : ''}${view.ma240_dist_pct.toFixed(1)}%）` /* i18n-allow */}</span></div>
+            ) : null}
+            {(!hk && (view.b2_disabled_reason || amv?.state?.toUpperCase() === 'BEAR')) ? (
+              <div className={ui.row}><span className={ui.k}>{'空头纪律' /* i18n-allow */}</span><span className={ui.v}>{view.b2_disabled_reason || '0AMV空头区间，按纪律禁用B2（仅防守或极小仓低吸）' /* i18n-allow */}</span></div>
+            ) : null}
+            {view.dual_stop?.structure_stop !== undefined ? (
+              <div className={ui.row}><span className={ui.k}>{'双硬止损' /* i18n-allow */}</span><span className={`${ui.v} ${ui.muted}`}>{`结构 ${view.dual_stop.structure_stop.toFixed(2)} · -7% ${view.dual_stop.hard_stop_half !== undefined ? view.dual_stop.hard_stop_half.toFixed(2) : '—'} · -9.5% ${view.dual_stop.hard_stop_clear !== undefined ? view.dual_stop.hard_stop_clear.toFixed(2) : '—'}` /* i18n-allow */}</span></div>
+            ) : null}
+            {view.kelly_sizing?.summary ? (
+              <div className={ui.row}><span className={ui.k}>{'仓位上限' /* i18n-allow */}</span><span className={`${ui.v} ${ui.muted}`}>{view.kelly_sizing.summary}</span></div>
             ) : null}
           </div>
         </>

@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
-import { buildEnrichedTrades, StrategyView } from '../src/client/StrategyView.tsx'
+import { buildEnrichedTrades, computeBatchAntiIllusionStats, StrategyView } from '../src/client/StrategyView.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { StrategyLocaleKey } from '../src/client/contract.ts'
 import type { BacktestResult, Kline } from '@dshtrading/strategies'
@@ -274,5 +274,30 @@ describe('策略回测过往交易详情与A股联动', () => {
     expect(fetchSymbols).toHaveBeenCalledWith('cn')
     expect(fetchSymbols).not.toHaveBeenCalledWith('us')
     expect(queryByText(/当前数据源未提供标的全集/)).toBeNull()
+  })
+
+  it('computeBatchAntiIllusionStats 准确计算等权池超额、平均持仓天数与剔除最佳1个入场日后的稳健均收益', () => {
+    const closedRows = [
+      {
+        key: 'a1', status: 'closed' as const, market: 'cn', symbol: '600519.SH',
+        signalDate: '2026-11-26', entryDate: '2026-11-27', entryPrice: 100, exitDate: '2026-12-01', exitPrice: 110,
+        holdingBars: 4, entryReason: 'B1', maxFavorablePct: 11, maxAdversePct: -1, returnPercent: 10.0, exitReason: '止盈', sortTime: 1,
+      },
+      {
+        key: 'b1', status: 'closed' as const, market: 'cn', symbol: '000001.SZ',
+        signalDate: '2026-12-01', entryDate: '2026-12-02', entryPrice: 10, exitDate: '2026-12-06', exitPrice: 9.8,
+        holdingBars: 4, entryReason: 'B1', maxFavorablePct: 1, maxAdversePct: -3, returnPercent: -2.0, exitReason: '止损', sortTime: 2,
+      },
+    ]
+    const closesBySymbolDate = new Map<string, Map<string, number>>([
+      ['600519.SH', new Map([['2026-11-27', 100], ['2026-12-01', 105], ['2026-12-02', 105], ['2026-12-06', 105]])],
+      ['000001.SZ', new Map([['2026-11-27', 10], ['2026-12-01', 10.5], ['2026-12-02', 10], ['2026-12-06', 10]])],
+    ])
+    const stats = computeBatchAntiIllusionStats(closedRows, closesBySymbolDate)
+    // 11-27->12-01 池等权涨幅 +5%，超额 +5%；12-02->12-06 池等权 0%，超额 -2%；均超额 +1.5%
+    expect(stats.avgExcessReturn).toBeCloseTo(1.5, 2)
+    expect(stats.avgHoldingBars).toBe(4)
+    // 剔除最佳入场日 2026-11-27(+10%) 后，仅剩 2026-12-02(-2%)
+    expect(stats.exBestDayAvgReturn).toBeCloseTo(-2.0, 2)
   })
 })

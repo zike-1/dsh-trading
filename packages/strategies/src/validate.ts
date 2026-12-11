@@ -473,10 +473,62 @@ export async function validateCustomScreener(
       volume: i % 7 === 5 ? 5000 : 800,
     })
   }
-  type ScreenerScenarioName = keyof typeof sampleScenarios | 'long'
+  // 多头缩量回调样例（150 根：趋势上涨后温和回踩 3 日并缩量企稳），供多头回调低吸类选股器试算命中。
+  const pullbackScenario: Kline[] = []
+  for (let i = 0; i < 150; i++) {
+    let close = 10 + i * 0.06
+    if (i >= 146 && i < 149) close = 10 + 145 * 0.06 - (i - 145) * 0.18
+    if (i === 149) close = pullbackScenario[148]!.close * 0.996
+    const open = close * 1.001
+    pullbackScenario.push({
+      openTime: 1700000000000 + i * 86_400_000,
+      open,
+      high: Math.max(open, close) * 1.004,
+      low: Math.min(open, close) * 0.996,
+      close,
+      volume: i === 149 ? 300 : 1200,
+    })
+  }
+
+  // 多头回踩反包样例（150 根：趋势上涨→3日回踩→控幅反包阳线），供反转共振类选股器试算命中。
+  const reboundScenario: Kline[] = []
+  for (let i = 0; i < 150; i++) {
+    let close = 10 + i * 0.06
+    if (i >= 146 && i < 149) close = 10 + 145 * 0.06 - (i - 145) * 0.22
+    if (i === 149) close = reboundScenario[148]!.close * 1.032
+    const open = i === 149 ? reboundScenario[148]!.close * 1.002 : close * 1.002
+    reboundScenario.push({
+      openTime: 1700000000000 + i * 86_400_000,
+      open,
+      high: Math.max(open, close) * 1.004,
+      low: Math.min(open, close) * 0.996,
+      close,
+      volume: i === 149 ? 1500 : 1000,
+    })
+  }
+
+  // 强趋势横盘贴白线样例（150 根：前段顺畅上涨推高双线与40日振幅，末尾 7 日缩量窄幅横盘等白线上移贴近），供防漏真龙横盘类选股器试算命中。
+  const strongFlatScenario: Kline[] = []
+  for (let i = 0; i < 150; i++) {
+    const close = i < 143 ? 10 + i * 0.08 : 10 + 142 * 0.08 + ((i % 2 === 0 ? 1 : -1) * 0.05)
+    const open = close * (i >= 143 ? 0.999 : 0.996)
+    strongFlatScenario.push({
+      openTime: 1700000000000 + i * 86_400_000,
+      open,
+      high: Math.max(open, close) * 1.005,
+      low: Math.min(open, close) * 0.995,
+      close,
+      volume: i >= 143 ? 500 : 1400,
+    })
+  }
+
+  type ScreenerScenarioName = keyof typeof sampleScenarios | 'long' | 'pullback' | 'rebound' | 'strongFlat'
   const scenarios: Array<{ name: ScreenerScenarioName; bars: Kline[] }> = [
     ...scenarioNames.map((name) => ({ name: name as ScreenerScenarioName, bars: sampleScenarios[name] })),
     { name: 'long' as const, bars: longScenario },
+    { name: 'pullback' as const, bars: pullbackScenario },
+    { name: 'rebound' as const, bars: reboundScenario },
+    { name: 'strongFlat' as const, bars: strongFlatScenario },
   ]
 
   let matchedScenario = false

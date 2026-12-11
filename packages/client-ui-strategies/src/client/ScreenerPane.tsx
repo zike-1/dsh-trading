@@ -45,9 +45,9 @@ const SCREENER_STORE_KEY = 'dshtrading.screener.v1'
 const SCAN_EVAL_TIMEOUT_MS = 1000
 
 const DEFAULT_STORED: ScreenerStateStored = {
-  screenerId: 'scr.zt_dual_bull',
+  screenerId: 'scr.zt_super_b1',
   paramsMap: {},
-  scanLimit: 300,
+  scanLimit: 5000,
   scope: 'main',
 }
 
@@ -55,7 +55,7 @@ const DEFAULT_STORED: ScreenerStateStored = {
 const SCAN_CONCURRENCY = 5
 
 const SCAN_LIMIT_MIN = 50
-const SCAN_LIMIT_MAX = 5000
+const SCAN_LIMIT_MAX = 6000
 const CN_MAIN_BOARD_RE = /^(60[0135]\d{3}\.SH|00[0123]\d{3}\.SZ)$/i
 
 const SHANGHAI_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
@@ -104,6 +104,8 @@ interface ScreenerCacheEntry {
   universeSize: number | null
   rows: ScanRow[]
   errorMsg: string | null
+  elapsedMs?: number | undefined
+  dataDate?: string | undefined
 }
 
 /** 模块级选股结果缓存（按 market:screenerId 记忆）：切到中栏 K 线看图再切回策略页时直接恢复上次选股结果，无需重跑。 */
@@ -149,6 +151,24 @@ export interface ScreenerPaneProps {
     saveCustomScreener?: ((input: ScreenerEditorSaveInput) => Promise<{ ok: true } | { ok: false; reason: string } | null>) | undefined
     deleteCustomScreener?: ((id: string) => Promise<boolean>) | undefined
     resetScreener?: ((id: string) => Promise<{ ok: boolean; changed: boolean } | null>) | undefined
+    scanScreener?: ((input: {
+      screenerId: string
+      market?: string | undefined
+      scope?: ScreenerScope | undefined
+      scanLimit?: number | undefined
+      params?: Record<string, number> | undefined
+      symbols?: Array<{ market?: string; symbol: string; name?: string }> | undefined
+    }) => Promise<{
+      ok: true
+      screenerId: string
+      dataDate: string
+      universeSize: number
+      scanned: number
+      failed: number
+      elapsedMs: number
+      cached: boolean
+      hits: ScanRow[]
+    } | null>) | undefined
     fetchStrategyTombstones?: (() => Promise<string[]>) | undefined
     getWatchlistPool?: ((preferredMarket?: string) => {
       kind: 'group' | 'watchlist'
@@ -376,6 +396,10 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
   const [universeSize, setUniverseSize] = useState<number | null>(initialCached?.universeSize ?? null)
   const [rows, setRows] = useState<ScanRow[]>(initialCached?.rows ?? [])
   const [errorMsg, setErrorMsg] = useState<string | null>(initialCached?.errorMsg ?? null)
+  const [scanMetaExtra, setScanMetaExtra] = useState<{ elapsedMs?: number | undefined; dataDate?: string | undefined }>({
+    elapsedMs: initialCached?.elapsedMs,
+    dataDate: initialCached?.dataDate,
+  })
 
   useEffect(() => {
     if (scanning || currentScreener === null) return
@@ -386,12 +410,14 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
       setUniverseSize(cached.universeSize)
       setRows(cached.rows)
       setErrorMsg(cached.errorMsg)
+      setScanMetaExtra({ elapsedMs: cached.elapsedMs, dataDate: cached.dataDate })
     } else {
       setScanScreener(null)
       setProgress({ done: 0, total: 0, hits: 0, failed: 0 })
       setUniverseSize(null)
       setRows([])
       setErrorMsg(null)
+      setScanMetaExtra({})
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [universeMarket, currentScreener?.id])
@@ -418,8 +444,61 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
     setErrorMsg(null)
     setProgress({ done: 0, total: 0, hits: 0, failed: 0 })
     setUniverseSize(null)
+    setScanMetaExtra({})
     let activeUniverseSize: number | null = null
     try {
+      // A 股高速通道：优先走后端本地批量直读（通达信 .day + daily-bars 增量，全市场几秒完成，0 网络请求）。
+      if (universeMarket === 'cn' && typeof stableBridge.scanScreener === 'function') {
+        let poolItems: Array<{ market: string; symbol: string; name?: string }> | undefined
+        if (effectiveScope === 'pool') {
+          const pool = stableBridge.getWatchlistPool?.(universeMarket)
+          if (!pool || pool.items.length === 0) {
+            setErrorMsg(t('sv.pool.empty'))
+            setScanning(false)
+            return
+          }
+          poolItems = pool.items
+        }
+        const batch = await stableBridge.scanScreener({
+          screenerId: activeScreener.id,
+          market: 'cn',
+          scope: effectiveScope,
+          scanLimit,
+          params: currentParams,
+          ...(poolItems ? { symbols: poolItems } : {}),
+        })
+        if (runIdRef.current !== runId) return
+        if (batch !== null && batch.ok) {
+          const finalProgress = {
+            done: batch.scanned,
+            total: batch.scanned,
+            hits: batch.hits.length,
+            failed: batch.failed,
+          }
+          const finalError = batch.failed > 0 ? `${t('sv.error.failed')} (${batch.failed}/${batch.scanned})` : null
+          setUniverseSize(batch.universeSize)
+          setProgress(finalProgress)
+          setRows(batch.hits)
+          setErrorMsg(finalError)
+          setScanMetaExtra({ elapsedMs: batch.elapsedMs, dataDate: batch.dataDate })
+          screenerCacheByKey.set(cacheKey, {
+            scanScreener: activeScreener,
+            progress: finalProgress,
+            universeSize: batch.universeSize,
+            rows: batch.hits,
+            errorMsg: finalError,
+            elapsedMs: batch.elapsedMs,
+            dataDate: batch.dataDate,
+          })
+          if (batch.hits.length > 0) {
+            stableBridge.publishStrategyResults?.(buildScreenerRightPanelPayload(activeScreener, batch.hits, t), {
+              openPanel: false,
+            })
+          }
+          return
+        }
+      }
+
       let capped: Array<{ market: string; symbol: string; name?: string }> = []
       if (effectiveScope === 'pool') {
         const pool = stableBridge.getWatchlistPool?.(universeMarket)
@@ -760,6 +839,8 @@ export function ScreenerPane({ t, market, bridge }: ScreenerPaneProps) {
                 {t('sv.screener.universePrefix')} {universeSize ?? '--'} · {t('sv.screener.scanned')}{' '}
                 {progress.done}/{progress.total} · {t('sv.screener.hits')} {progress.hits} ·{' '}
                 {t('sv.screener.failed')} {progress.failed}
+                {scanMetaExtra.elapsedMs !== undefined ? ` · ${(scanMetaExtra.elapsedMs / 1000).toFixed(2)}s` : ''}
+                {scanMetaExtra.dataDate ? ` · ${scanMetaExtra.dataDate}` : ''}
               </span>
               <div className={css.progressWrap}>
                 <div

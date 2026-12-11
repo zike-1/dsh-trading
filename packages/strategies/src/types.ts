@@ -74,6 +74,16 @@ export interface BacktestMetrics {
   readonly profitFactor: number  // 盈亏比（总盈利金额 / 总亏损金额；若无亏损且有盈利返回 Infinity，无交易返回 0）
   readonly tradeCount: number    // 交易总笔数
   readonly exposure: number      // 市场暴露度 %（持仓周期占总回测周期比例）
+  /** 同期买入持有基准收益率 % */
+  readonly benchmarkReturn?: number
+  /** 相对同期基准超额收益 %（totalReturn - benchmarkReturn） */
+  readonly excessReturn?: number
+  /** 单笔交易期望净收益 %（已平仓交易 returnPercent 均值） */
+  readonly expectancy?: number
+  /** 平均持仓根数（天） */
+  readonly avgHoldingBars?: number
+  /** 剔除权益曲线涨幅最好 1 个交易日后的稳健累计收益率 %（防单日暴涨幻觉） */
+  readonly exBestDayReturn?: number
 }
 
 export interface BacktestResult {

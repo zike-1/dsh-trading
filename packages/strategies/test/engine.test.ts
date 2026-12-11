@@ -103,4 +103,36 @@ describe('Strategy Engine', () => {
     expect(result.trades).toHaveLength(0)
     expect(result.finalCapital).toBe(100000)
   })
+
+  it('computes anti-illusion metrics: excessReturn, expectancy, avgHoldingBars, and exBestDayReturn', () => {
+    // 构造 6 根 K 线：第 2 根开盘买入(100)，第 3 根暴涨一天到 115(+15%)，第 4 根小跌到 114，第 5 根开盘卖出(114)
+    const dayMs = 86_400_000
+    const bars = [
+      { openTime: 1000, open: 100, high: 101, low: 99, close: 100, volume: 1000 },
+      { openTime: 1000 + dayMs, open: 100, high: 101, low: 99, close: 100, volume: 1000 },
+      { openTime: 1000 + 2 * dayMs, open: 100, high: 101, low: 99, close: 100, volume: 1000 },
+      { openTime: 1000 + 3 * dayMs, open: 100, high: 116, low: 100, close: 115, volume: 2000 },
+      { openTime: 1000 + 4 * dayMs, open: 115, high: 115, low: 113, close: 114, volume: 1000 },
+      { openTime: 1000 + 5 * dayMs, open: 114, high: 115, low: 113, close: 114, volume: 1000 },
+    ]
+    const strat: StrategyDefinition = {
+      id: 'one_day_spike',
+      horizon: 'short',
+      name: 'One Day Spike',
+      summary: '',
+      params: [],
+      compute: (b) => [
+        { index: 1, time: b[1]!.openTime, action: 'entry', direction: 'long', price: b[1]!.close, reason: 'buy' },
+        { index: 4, time: b[4]!.openTime, action: 'exit', direction: 'flat', price: b[4]!.close, reason: 'sell' },
+      ],
+    }
+    const res = run(bars, strat)
+    expect(res.metrics.benchmarkReturn).toBeCloseTo(14, 1)
+    expect(res.metrics.expectancy).toBeCloseTo(res.trades[0]!.returnPercent, 4)
+    expect(res.metrics.avgHoldingBars).toBe(3)
+    // 剔除暴涨 +15% 那一天后，策略净收益会显著掉到 0% 以下，暴露单日暴涨依赖
+    expect(res.metrics.totalReturn).toBeGreaterThan(10)
+    expect(res.metrics.exBestDayReturn).toBeLessThan(0)
+    expect(res.metrics.excessReturn).toBeCloseTo(res.metrics.totalReturn - (res.metrics.benchmarkReturn ?? 0), 4)
+  })
 })

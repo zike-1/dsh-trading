@@ -55,6 +55,34 @@ interface BridgeService {
   saveCustomScreener?(input: ScreenerEditorSaveInput): Promise<{ ok: true } | { ok: false; reason: string } | null>
   deleteCustomScreener?(id: string): Promise<boolean>
   resetScreener?(id: string): Promise<{ ok: boolean; changed: boolean } | null>
+  scanScreener?(input: {
+    screenerId: string
+    market?: string | undefined
+    scope?: 'main' | 'all' | 'pool' | undefined
+    scanLimit?: number | undefined
+    params?: Record<string, number> | undefined
+    symbols?: Array<{ market?: string; symbol: string; name?: string }> | undefined
+  }): Promise<{
+    ok: true
+    screenerId: string
+    dataDate: string
+    universeSize: number
+    scanned: number
+    failed: number
+    elapsedMs: number
+    cached: boolean
+    hits: Array<{
+      market: string
+      symbol: string
+      name?: string
+      date: string
+      price: number
+      metrics: Record<string, number>
+      reason: string
+      reasonKey?: string
+      reasonParams?: Record<string, string | number>
+    }>
+  } | null>
   // 自选/分组池与跳图复盘（可选：老 shell 缺席时退回单股与非跳转行）。
   getWatchlistPool?(preferredMarket?: string): {
     kind: 'group' | 'watchlist'
@@ -106,6 +134,7 @@ export function apply(ctx: ClientContext): void {
       saveCustomScreener: faces.tradingBridge.saveCustomScreener?.bind(faces.tradingBridge),
       deleteCustomScreener: faces.tradingBridge.deleteCustomScreener?.bind(faces.tradingBridge),
       resetScreener: faces.tradingBridge.resetScreener?.bind(faces.tradingBridge),
+      scanScreener: faces.tradingBridge.scanScreener?.bind(faces.tradingBridge),
       getWatchlistPool: faces.tradingBridge.getWatchlistPool?.bind(faces.tradingBridge),
       focusChartOnTrade: faces.tradingBridge.focusChartOnTrade?.bind(faces.tradingBridge),
       selectInstrument: faces.tradingBridge.selectInstrument?.bind(faces.tradingBridge),

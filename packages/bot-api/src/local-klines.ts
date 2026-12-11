@@ -9,10 +9,10 @@
  * 接管 A 股个股和场内 ETF（ETF 价格精度和成交量单位另有处理，见 decodeDayFile）；
  * 指数的成交量口径不同，LOF 等其它基金没核对过，都留给接口。
  */
-import { open, readdir, readFile } from 'node:fs/promises'
+import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Kline } from '@dshtrading/api'
-import { tdxDir } from './local-data-config.ts'
+import { dailyBarsDir, tdxDir } from './local-data-config.ts'
 import { gbbqSymbol, isAShareStock, readLocalDividends, readLocalSplits, type DividendEvent, type SplitEvent } from './local-gbbq.ts'
 export { isAShareStock } from './local-gbbq.ts'
 
@@ -226,7 +226,108 @@ async function adjustEvents(key: string, kind: 'stock' | 'etf'): Promise<Dividen
   return splits === null ? null : [...dividends, ...splitEvents(splits)]
 }
 
-/** 只读 .day 和 gbbq，不接受请求参数中的路径。任何一步读不到都返回 null，调用方走接口。 */
+export interface DailyBarsOverlay {
+  version: string
+  latestDate: number
+  /** key (sh600519) -> 按日期升序的增量日线 */
+  byKey: Map<string, RawDayBar[]>
+}
+
+let overlayCache: { dir: string; checkedAt: number; data: DailyBarsOverlay } | undefined
+const OVERLAY_CHECK_MS = 10_000
+
+/** 读取固定目录（daily-bars/YYYYMMDD.json）中的每日增量日线（10 秒版本缓存）。 */
+export async function loadDailyBarsOverlay(): Promise<DailyBarsOverlay> {
+  const dir = dailyBarsDir()
+  const now = Date.now()
+  if (overlayCache && overlayCache.dir === dir && now - overlayCache.checkedAt < OVERLAY_CHECK_MS) {
+    return overlayCache.data
+  }
+  const empty: DailyBarsOverlay = { version: '', latestDate: 0, byKey: new Map() }
+  let entries: string[]
+  try {
+    entries = (await readdir(dir)).filter(n => /^\d{8}\.json$/.test(n)).sort()
+  } catch {
+    overlayCache = { dir, checkedAt: now, data: empty }
+    return empty
+  }
+  if (entries.length === 0) {
+    overlayCache = { dir, checkedAt: now, data: empty }
+    return empty
+  }
+  // 只取最近 35 个增量日（足以覆盖通达信长期未更新的缺口）
+  const recent = entries.slice(-35)
+  const sigParts: string[] = []
+  for (const name of recent) {
+    try {
+      const st = await stat(join(dir, name))
+      sigParts.push(`${name}:${st.size}:${Math.trunc(st.mtimeMs)}`)
+    } catch {
+      /* ignore */
+    }
+  }
+  const version = sigParts.join('|')
+  if (overlayCache && overlayCache.dir === dir && overlayCache.data.version === version) {
+    overlayCache.checkedAt = now
+    return overlayCache.data
+  }
+
+  const byKey = new Map<string, RawDayBar[]>()
+  let latestDate = 0
+  for (const name of recent) {
+    const fileDate = Number(name.slice(0, 8))
+    if (!Number.isFinite(fileDate) || fileDate < 19900101) continue
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, name), 'utf8')) as {
+        date?: string
+        bars?: Record<string, number[]>
+      }
+      const d = parsed.date && /^\d{8}$/.test(parsed.date) ? Number(parsed.date) : fileDate
+      const barsMap = parsed.bars
+      if (!barsMap || typeof barsMap !== 'object') continue
+      if (d > latestDate) latestDate = d
+      for (const [key, tuple] of Object.entries(barsMap)) {
+        if (!Array.isArray(tuple) || tuple.length < 5) continue
+        const [o, h, l, c, vol, amt] = tuple
+        if (!(c! > 0 && o! > 0 && h! >= l! && l! > 0)) continue
+        const bar: RawDayBar = {
+          date: d,
+          open: o!,
+          high: h!,
+          low: l!,
+          close: c!,
+          volume: vol!,
+          ...(typeof amt === 'number' && Number.isFinite(amt) && amt > 0 ? { amount: amt } : {}),
+        }
+        const list = byKey.get(key)
+        if (list === undefined) byKey.set(key, [bar])
+        else list.push(bar)
+      }
+    } catch {
+      /* 单日文件损坏不影响其余日期 */
+    }
+  }
+  const data: DailyBarsOverlay = { version, latestDate, byKey }
+  overlayCache = { dir, checkedAt: now, data }
+  return data
+}
+
+/** 将本地固定目录中的增量日线合并到通达信 .day 末尾（仅追加严格更新且无缺口除权的交易日）。 */
+export function mergeOverlayBars(
+  base: readonly RawDayBar[],
+  extra: readonly RawDayBar[] | undefined,
+  events: readonly DividendEvent[],
+): RawDayBar[] {
+  if (!extra || extra.length === 0 || base.length === 0) return [...base]
+  const lastDate = base[base.length - 1]!.date
+  const newer = extra.filter(b => b.date > lastDate)
+  if (newer.length === 0) return [...base]
+  // 若本地最后一根之后有除权除息，不直接拼接未复权增量，避免产生假跳空
+  if (hasExRightsAfter(events, lastDate)) return [...base]
+  return [...base, ...newer]
+}
+
+/** 只读 .day 和 gbbq（自动叠合 daily-bars 增量），不接受请求参数中的路径。任何一步读不到都返回 null，调用方走接口。 */
 export async function readLocalBars(symbol: string): Promise<Kline[] | null> {
   const key = gbbqSymbol(symbol)
   if (key === null) return null
@@ -235,9 +336,11 @@ export async function readLocalBars(symbol: string): Promise<Kline[] | null> {
   const root = tdxDir()
   if (root === undefined) return null
   try {
-    const bars = decodeDayFile(await readFile(join(root, 'vipdoc', key.slice(0, 2), 'lday', `${key}.day`)), kind)
+    const rawBars = decodeDayFile(await readFile(join(root, 'vipdoc', key.slice(0, 2), 'lday', `${key}.day`)), kind)
     const events = await adjustEvents(key, kind)
-    if (bars.length === 0 || events === null) return null
+    if (rawBars.length === 0 || events === null) return null
+    const overlay = await loadDailyBarsOverlay()
+    const bars = mergeOverlayBars(rawBars, overlay.byKey.get(key), events)
     if (kind === 'stock') return toKlines(forwardAdjust(bars, events, 2))
     // ETF：分红和份额拆分一起复权；复权后还有的大跳变（拆分没记录）才截断
     return toKlines(sinceLastSplit(forwardAdjust(bars, events, 3)))

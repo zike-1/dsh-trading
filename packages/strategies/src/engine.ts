@@ -54,6 +54,11 @@ export function run(
         profitFactor: 0,
         tradeCount: 0,
         exposure: 0,
+        benchmarkReturn: 0,
+        excessReturn: 0,
+        expectancy: 0,
+        avgHoldingBars: 0,
+        exBestDayReturn: 0,
       },
       initialCapital,
       finalCapital: initialCapital,
@@ -205,18 +210,31 @@ export function run(
     }
   }
 
-  // Sharpe 计算
+  // Sharpe 与剔除最佳 1 日稳健收益计算
   let sharpe = 0
+  let exBestDayReturn = totalReturn
   if (equityPoints.length > 1) {
     const returns: number[] = []
+    let bestIdx = -1
+    let bestRet = 0
     for (let k = 1; k < equityPoints.length; k++) {
       const prev = equityPoints[k - 1].equity
       const curr = equityPoints[k].equity
-      if (prev > 0) {
-        returns.push((curr - prev) / prev)
-      } else {
-        returns.push(0)
+      const r = prev > 0 ? (curr - prev) / prev : 0
+      returns.push(r)
+      if (r > bestRet) {
+        bestRet = r
+        bestIdx = k - 1
       }
+    }
+
+    if (bestIdx >= 0 && bestRet > 0) {
+      let comp = 1
+      for (let i = 0; i < returns.length; i++) {
+        if (i === bestIdx) continue
+        comp *= 1 + returns[i]!
+      }
+      exBestDayReturn = (comp - 1) * 100
     }
 
     if (returns.length > 1) {
@@ -230,6 +248,17 @@ export function run(
     }
   }
 
+  const firstOpen = bars[0]!.open > 0 ? bars[0]!.open : bars[0]!.close
+  const lastClose = bars[bars.length - 1]!.close
+  const benchmarkReturn = firstOpen > 0 ? ((lastClose / firstOpen) - 1) * 100 : 0
+  const excessReturn = totalReturn - benchmarkReturn
+  const expectancy = tradeCount > 0
+    ? trades.reduce((sum, t) => sum + t.returnPercent, 0) / tradeCount
+    : 0
+  const avgHoldingBars = tradeCount > 0
+    ? trades.reduce((sum, t) => sum + t.holdingBars, 0) / tradeCount
+    : 0
+
   const metrics: BacktestMetrics = {
     totalReturn,
     cagr,
@@ -239,6 +268,11 @@ export function run(
     profitFactor,
     tradeCount,
     exposure,
+    benchmarkReturn,
+    excessReturn,
+    expectancy,
+    avgHoldingBars,
+    exBestDayReturn,
   }
 
   return {

@@ -123,7 +123,77 @@ interface BatchBacktestSummary {
   avgReturn: number
   avgMfe: number
   avgMae: number
+  /** 相对同期自选/分组等权池的平均超额收益 %（无法构造等权池时为 null） */
+  avgExcessReturn: number | null
+  /** 平均持仓天数 */
+  avgHoldingBars: number
+  /** 剔除贡献最大 1 个入场日后的剩余交易平均净收益 %（防单日普涨幻觉） */
+  exBestDayAvgReturn: number | null
   trades: EnrichedTradeRow[]
+}
+
+/** 批量回测防自欺统计：同窗口等权超额 + 平均持仓天数 + 剔除收益最好1个入场日后的稳健均收益。 */
+export function computeBatchAntiIllusionStats(
+  closedRows: readonly EnrichedTradeRow[],
+  closesBySymbolDate: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): {
+  avgExcessReturn: number | null
+  avgHoldingBars: number
+  exBestDayAvgReturn: number | null
+} {
+  if (closedRows.length === 0) {
+    return { avgExcessReturn: null, avgHoldingBars: 0, exBestDayAvgReturn: null }
+  }
+  const avgHoldingBars = closedRows.reduce((s, r) => s + r.holdingBars, 0) / closedRows.length
+
+  // 1) 同窗口全池等权超额：对每笔交易 (entryDate -> exitDate)，对比池内所有同期有价股票的等权涨跌幅
+  let excessSum = 0
+  let excessCount = 0
+  if (closesBySymbolDate.size >= 2) {
+    for (const tr of closedRows) {
+      if (!tr.exitDate) continue
+      let peerRetSum = 0
+      let peerCnt = 0
+      for (const dateMap of closesBySymbolDate.values()) {
+        const p0 = dateMap.get(tr.entryDate)
+        const p1 = dateMap.get(tr.exitDate)
+        if (p0 !== undefined && p1 !== undefined && p0 > 0) {
+          peerRetSum += ((p1 / p0) - 1) * 100
+          peerCnt += 1
+        }
+      }
+      if (peerCnt >= 2) {
+        excessSum += tr.returnPercent - peerRetSum / peerCnt
+        excessCount += 1
+      }
+    }
+  }
+  const avgExcessReturn = excessCount > 0 ? excessSum / excessCount : null
+
+  // 2) 剔除收益贡献最高的 1 个入场日（如 11/27 单日大反弹拉高全盘）
+  const dayTotal = new Map<string, number>()
+  for (const tr of closedRows) {
+    dayTotal.set(tr.entryDate, (dayTotal.get(tr.entryDate) ?? 0) + tr.returnPercent)
+  }
+  let bestDay: string | null = null
+  let bestContrib = 0
+  for (const [day, contrib] of dayTotal.entries()) {
+    if (contrib > bestContrib) {
+      bestContrib = contrib
+      bestDay = day
+    }
+  }
+  let exBestDayAvgReturn: number | null = null
+  if (bestDay !== null && dayTotal.size > 1) {
+    const rest = closedRows.filter((tr) => tr.entryDate !== bestDay)
+    if (rest.length > 0) {
+      exBestDayAvgReturn = rest.reduce((s, r) => s + r.returnPercent, 0) / rest.length
+    }
+  } else if (bestDay === null) {
+    exBestDayAvgReturn = closedRows.reduce((s, r) => s + r.returnPercent, 0) / closedRows.length
+  }
+
+  return { avgExcessReturn, avgHoldingBars, exBestDayAvgReturn }
 }
 
 /** 模块级批量回测结果缓存（按 market:strategyId 记忆）：切到 K 线复盘再切回策略页时直接恢复，无需重新扫描自选池。 */
@@ -599,6 +669,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
     let done = 0
     let stocksCovered = 0
     const allRows: EnrichedTradeRow[] = []
+    const closesBySymbolDate = new Map<string, Map<string, number>>()
 
     const worker = async () => {
       while (cursor < pool.items.length && runSeqRef.current === seq) {
@@ -616,6 +687,11 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
               close: b.close,
               volume: b.volume,
             }))
+            const dateClose = new Map<string, number>()
+            for (const b of klines) {
+              dateClose.set(formatMarketDate(b.openTime, item.market), b.close)
+            }
+            closesBySymbolDate.set(item.symbol, dateClose)
             const bt = run(klines, strat, params)
             stocksCovered += 1
             allRows.push(...buildEnrichedTrades(klines, bt, item))
@@ -656,6 +732,7 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         sumMae += tr.maxAdversePct
       }
 
+      const antiIllusion = computeBatchAntiIllusionStats(closedRows, closesBySymbolDate)
       const summary: BatchBacktestSummary = {
         stocksCovered,
         totalTrades,
@@ -665,6 +742,9 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
         avgReturn: totalTrades > 0 ? sumReturn / totalTrades : 0,
         avgMfe: totalTrades > 0 ? sumMfe / totalTrades : 0,
         avgMae: totalTrades > 0 ? sumMae / totalTrades : 0,
+        avgExcessReturn: antiIllusion.avgExcessReturn,
+        avgHoldingBars: antiIllusion.avgHoldingBars,
+        exBestDayAvgReturn: antiIllusion.exBestDayAvgReturn,
         trades: [...openRows, ...closedRows],
       }
       if (selectedId !== strat.id) {
@@ -1227,6 +1307,30 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
                     <span className={css.metricLabel}>{t('sv.metrics.exposure')}</span>
                     <span className={css.metricValue}>{formatPercent(singleResult.backtest.metrics.exposure)}</span>
                   </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.excessReturn')}</span>
+                    <span className={`${css.metricValue} ${(singleResult.backtest.metrics.excessReturn ?? 0) >= 0 ? css.trendUp : css.trendDown}`}>
+                      {singleResult.backtest.metrics.excessReturn !== undefined
+                        ? formatPercent(singleResult.backtest.metrics.excessReturn, true)
+                        : '--'}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.expectancy')}</span>
+                    <span className={`${css.metricValue} ${(singleResult.backtest.metrics.expectancy ?? 0) >= 0 ? css.trendUp : css.trendDown}`}>
+                      {singleResult.backtest.metrics.expectancy !== undefined
+                        ? `${formatPercent(singleResult.backtest.metrics.expectancy, true)} / ${formatNum(singleResult.backtest.metrics.avgHoldingBars ?? 0, 1)}d`
+                        : '--'}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.metrics.exBestDay')}</span>
+                    <span className={`${css.metricValue} ${(singleResult.backtest.metrics.exBestDayReturn ?? 0) >= 0 ? css.trendUp : css.trendDown}`}>
+                      {singleResult.backtest.metrics.exBestDayReturn !== undefined
+                        ? formatPercent(singleResult.backtest.metrics.exBestDayReturn, true)
+                        : '--'}
+                    </span>
+                  </div>
                 </div>
 
                 <div className={css.chartContainer}>
@@ -1289,6 +1393,24 @@ export function StrategyView({ t, bridge, useSelection }: StrategyViewProps) {
                     <span className={css.metricLabel}>{t('sv.batch.avgMae')}</span>
                     <span className={`${css.metricValue} ${css.trendDown}`}>
                       {formatPercent(batchResult.avgMae, true)}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.avgExcess')}</span>
+                    <span className={`${css.metricValue} ${(batchResult.avgExcessReturn ?? 0) >= 0 ? css.trendUp : css.trendDown}`}>
+                      {batchResult.avgExcessReturn !== null ? formatPercent(batchResult.avgExcessReturn, true) : '--'}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.avgHolding')}</span>
+                    <span className={css.metricValue}>
+                      {batchResult.totalTrades > 0 ? t('sv.trades.daysUnit', { days: formatNum(batchResult.avgHoldingBars, 1) }) : '--'}
+                    </span>
+                  </div>
+                  <div className={css.metricCard}>
+                    <span className={css.metricLabel}>{t('sv.batch.exBestDay')}</span>
+                    <span className={`${css.metricValue} ${(batchResult.exBestDayAvgReturn ?? 0) >= 0 ? css.trendUp : css.trendDown}`}>
+                      {batchResult.exBestDayAvgReturn !== null ? formatPercent(batchResult.exBestDayAvgReturn, true) : '--'}
                     </span>
                   </div>
                 </div>

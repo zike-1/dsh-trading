@@ -146,6 +146,19 @@ async function loadGbbq(sourceFile: string): Promise<NonNullable<typeof cached>>
   return cached
 }
 
+/** 批量选股专用：一次性返回已缓存的全市场 gbbq 解密表（0 重复 stat 开销）。 */
+export async function readAllLocalGbbq(): Promise<{
+  floats: Map<string, FloatShareEvent[]>
+  dividends: Map<string, DividendEvent[]>
+  splits: Map<string, SplitEvent[]>
+} | null> {
+  try {
+    return await loadGbbq(gbbqFile())
+  } catch {
+    return null
+  }
+}
+
 /** 某只股票的除权除息（键形如 sh601985）。读不到文件时返回 null，没有分红过返回空数组。 */
 export async function readLocalDividends(key: string): Promise<DividendEvent[] | null> {
   try {

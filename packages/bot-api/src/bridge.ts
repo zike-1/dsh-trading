@@ -60,6 +60,7 @@ import { mergeActiveBuyPoints, readActiveBuySnapshots, shanghaiDate, type Active
 import type { TdxFormulaRunnerLike, TdxFormulasWire, TdxSelectWire, ZtForwardTestWire, ZtReviewWire } from './tdx-formula.ts'
 import { ZT_HK_DAILY_LIMIT, ZT_HK_SYMBOL, isZtChartDate, readZtChartSnapshot, ztChartSnapshotFromKlines, ztHkDailyBarState, ztHkSnapshotNeedsClose } from './zt-chart-diagnosis.ts'
 import { forwardTestSignature, listReportDays, readDividendReplay, readFormulaReplay, readReportDay, type ReportDayWire, type ReportDaysWire } from './local-reports.ts'
+import { runLocalBatchScreenerScan, type ScreenerScanRequest, type ScreenerScanResult } from './local-screener-scan.ts'
 import { reportDir } from './local-data-config.ts'
 import type { ReportGenerationState } from './tdx-formula.ts'
 
@@ -1925,6 +1926,27 @@ export class TradingBridge {
     return { ok: true, screeners }
   }
 
+  /** 本地高速批量选股（POST /strategies/screeners/scan）：A 股直读本地通达信+daily-bars 增量。 */
+  async scanScreener(body: unknown): Promise<ScreenerScanResult | { ok: false; reason: string }> {
+    const input = (typeof body === 'object' && body !== null ? body : {}) as Partial<ScreenerScanRequest>
+    const screenerId = typeof input.screenerId === 'string' ? input.screenerId.trim() : ''
+    if (!screenerId) throw new BridgeProtocolError(400, 'scan screener: screenerId is required')
+    const customRecords = this.host.screenerStore !== undefined ? await this.host.screenerStore.list() : []
+    const res = await runLocalBatchScreenerScan(
+      {
+        screenerId,
+        market: typeof input.market === 'string' ? input.market : 'cn',
+        scope: input.scope === 'all' || input.scope === 'pool' ? input.scope : 'main',
+        scanLimit: typeof input.scanLimit === 'number' ? input.scanLimit : undefined,
+        params: typeof input.params === 'object' && input.params !== null ? input.params : undefined,
+        symbols: Array.isArray(input.symbols) ? input.symbols : undefined,
+      },
+      customRecords,
+    )
+    if (res === null) return { ok: false, reason: 'local batch scan unavailable' }
+    return res
+  }
+
   /**
    * 保存自定义选股器（选股器管理，PUT /strategies/screeners）：桥侧 vm 沙箱全量
    * 校验（结构/语法/多场景试算/ScreenerMatch 形状）通过才落盘。id 命中内置选股器
@@ -2974,6 +2996,12 @@ export const BRIDGE_WRITE_ROUTES: readonly BridgeWriteRoute[] = [
       if (!id) throw new BridgeProtocolError(400, 'reset screener: id is required')
       return { status: 200, payload: await bridge.resetScreener(id) }
     },
+  },
+  {
+    method: 'POST',
+    pathname: '/strategies/screeners/scan',
+    invalidates: [],
+    handle: async ({ bridge, body }) => ({ status: 200, payload: await bridge.scanScreener(body) }),
   },
   {
     method: 'POST',

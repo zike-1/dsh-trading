@@ -67,6 +67,15 @@ function Section({ title, count, hint, children }: { title: string; count?: stri
   )
 }
 
+const AMV_MACD_GUIDE = [ // i18n-allow
+  '【0AMV MACD 周期解读】',
+  '• 0轴上二次金叉主升：最流畅主升浪，顺势抓主线板块',
+  '• 刚过0轴震荡：首次上穿0轴常有反复与假突破，仓位宜克制',
+  '• 0轴上死叉警戒：动能衰减，防主升告一段落',
+  '• 0轴下修复/空头：水下压制，防守控仓为主',
+  '【防半场开香槟】上午盘中冲过 +4% 仅记观察，必须等 14:35 尾盘或收盘守稳且无长上影大幅回吐。',
+].join('\n')
+
 function AmvCard({ t, amv, behind }: { t: ReportTranslate; amv: ClientReport['amv']; behind: boolean }) {
   if (!amv?.state) return <div className={`${ui.card} ${ui.empty}`}>{t('report.amvMissing')}</div>
   const bull = amv.state.toUpperCase() === 'BULL'
@@ -77,6 +86,15 @@ function AmvCard({ t, amv, behind }: { t: ReportTranslate; amv: ClientReport['am
       : amv.gate_level === 'CLOSED'
         ? <span className={`${ui.tag} ${ui.tagSell}`}>{'空头禁推' /* i18n-allow */}</span>
         : null
+  const macdCode = amv.macd_phase_code ?? ''
+  const macdPhase = amv.macd_phase ?? ''
+  const macdCls = macdCode === 'BULL_SECOND_CROSS'
+    ? `${ui.tag} ${ui.tagBuy}`
+    : macdCode === 'JUST_ABOVE_ZERO' || macdCode === 'ABOVE_ZERO_DEAD_CROSS'
+      ? `${ui.tag} ${ui.tagWarn}`
+      : macdCode === 'BELOW_ZERO_BEAR'
+        ? `${ui.tag} ${ui.tagSell}`
+        : ui.tag!
   const techParts: string[] = []
   if (amv.ma10 !== undefined && amv.ma10 !== null && Number.isFinite(amv.ma10)) {
     const label = amv.above_ma10 ? '站上MA10' : 'MA10下方' // i18n-allow
@@ -89,9 +107,15 @@ function AmvCard({ t, amv, behind }: { t: ReportTranslate; amv: ClientReport['am
   const hasOverlay = (amv.series ?? []).some(p => p.ma10 !== undefined && p.ma10 > 0)
   return (
     <div className={ui.card} role="group" aria-label={t('report.amvTitle')}>
-      <div className={ui.amvSummary}>
+      <div className={`${ui.amvSummary} ${ui.hintAnchor}`}>
         <span className={`${ui.state} ${bull ? ui.stateBull : ui.stateBear}`}>{bull ? t('report.stateBull') : t('report.stateBear')}</span>
         {gateBadge}
+        {macdPhase && macdCode !== 'INSUFFICIENT' ? (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+            <span className={macdCls}>{`MACD:${macdPhase}` /* i18n-allow */}</span>
+            <ReportHint label={'0AMV MACD 周期说明' /* i18n-allow */} text={AMV_MACD_GUIDE} />
+          </span>
+        ) : null}
         <span>{t('report.amvMeta', { days: amv.days_in_state ?? '—', since: amv.since ?? '—' })} <b className={signClass(amv.pct_chg)}>{pct(amv.pct_chg)}</b></span>
       </div>
       {techParts.length > 0 ? <div className={ui.lead} style={{ margin: 0 }}>{techParts.join(' · ')}</div> : null}
@@ -419,12 +443,27 @@ export function ReportView({ t, report, published, observation, observationNotic
                         {today.length === 0 && earlier.length === 0 ? <span className={ui.muted}>{t('zt.none')}</span> : null}
                       </span>
                     </div>
+                    {((item.white ?? 0) > 0 || (item.yellow ?? 0) > 0) ? (
+                      <div className={ui.row}>
+                        <span className={ui.k}>{'双线' /* i18n-allow */}</span>
+                        <span className={`${ui.v} ${ui.muted}`}>
+                          {`白 ${(item.white ?? 0) > 0 ? formatPrice(item.white!) : '—'} / 黄 ${(item.yellow ?? 0) > 0 ? formatPrice(item.yellow!) : '—'}${item.line ? ` · ${item.line}` : ''}` /* i18n-allow */}
+                          {item.ma240_pressure ? <span className={`${ui.tag} ${ui.tagWarn}`} style={{ marginLeft: 4 }}>⚠ {item.ma240_pressure}</span> : null}
+                        </span>
+                      </div>
+                    ) : null}
                     {item.dual_stop?.structure_stop !== undefined ? (
                       <div className={ui.row}>
                         <span className={ui.k}>{'止损' /* i18n-allow */}</span>
                         <span className={`${ui.v} ${ui.muted}`}>
                           {`结构 ${formatPrice(item.dual_stop.structure_stop)} · -7% ${item.dual_stop.hard_stop_half !== undefined ? formatPrice(item.dual_stop.hard_stop_half) : '—'} · -9.5% ${item.dual_stop.hard_stop_clear !== undefined ? formatPrice(item.dual_stop.hard_stop_clear) : '—'}` /* i18n-allow */}
                         </span>
+                      </div>
+                    ) : null}
+                    {item.kelly_sizing?.summary ? (
+                      <div className={ui.row}>
+                        <span className={ui.k}>{'仓位' /* i18n-allow */}</span>
+                        <span className={`${ui.v} ${ui.muted}`}>{item.kelly_sizing.summary}</span>
                       </div>
                     ) : null}
                     <div className={ui.row}><span className={ui.k}>BOLL</span><span className={`${ui.v} ${ui.muted}`}>{t('zt.bollValue', { day: item.boll_day ?? '—', week: item.boll_week ?? '—' })}</span></div>
@@ -477,6 +516,7 @@ export function ReportView({ t, report, published, observation, observationNotic
                     {item.is_sector_leader ? <span className={`${ui.tag} ${ui.tagSrc}`}>{'中军' /* i18n-allow */}</span> : null}
                     {(item.reasons ?? []).map(reason => <span key={reason} className={reasonTagClass(reason)}>{reason}</span>)}
                     {(item.b1_flaws ?? []).map(flaw => <span key={flaw} className={`${ui.tag} ${ui.tagWarn}`}>⚠ {flaw}</span>)}
+                    {item.ma240_pressure ? <span className={`${ui.tag} ${ui.tagWarn}`}>⚠ {item.ma240_pressure}</span> : null}
                     {(item.b1_flaw_penalty ?? 0) > 0 ? <span className={`${ui.tag} ${ui.tagSell}`}>{`扣${item.b1_flaw_penalty}分` /* i18n-allow */}</span> : null}
                   </div>
                   {footerParts.length > 0 ? <div className={ui.muted} style={{ fontSize: 11.5 }}>{footerParts.join(' · ')}</div> : null}

@@ -553,8 +553,13 @@ export interface ClientZtStockView {
     suggested_cap_pct?: number
     half_kelly_pct?: number
     table_fee_cap_pct?: number
+    amv_gate_level?: string
     summary?: string
   }
+  ma240?: number
+  ma240_dist_pct?: number | null
+  ma240_pressure?: string
+  b2_disabled_reason?: string
 }
 
 export interface ClientZtReviewItem {
@@ -582,6 +587,10 @@ export interface ClientZtAmv {
   state?: string
   since?: string
   days_in_state?: number
+  gate_level?: string
+  macd_phase?: string
+  macd_phase_code?: string
+  macd_hint?: string
 }
 
 export interface ZtChartSnapshot {
@@ -664,7 +673,10 @@ export interface ClientReport {
     date?: string; state?: string; since?: string; days_in_state?: number; pct_chg?: number; bull_at?: number | null; bear_at?: number | null
     ma10?: number | null; above_ma10?: boolean; dist_ma10_pct?: number | null
     white?: number | null; yellow?: number | null; line_position?: string
-    upper_shadow_warning?: boolean; gate_level?: string; gate_hint?: string; warnings?: string[]
+    upper_shadow_warning?: boolean; intraday_max_pct?: number; intraday_fakeout_warning?: boolean
+    macd_dif?: number | null; macd_dea?: number | null; macd_hist?: number | null
+    macd_phase?: string; macd_phase_code?: string; macd_hint?: string
+    gate_level?: string; gate_hint?: string; warnings?: string[]
     series?: Array<{ date: string; close: number; open?: number; high?: number; low?: number; state?: string; ma10?: number; white?: number; yellow?: number }>
   } | null
   amv_behind?: boolean
@@ -1033,6 +1045,56 @@ export async function fetchStrategyTombstones(): Promise<string[]> {
 /* ------------------------------------------------------------------ */
 /* 自定义选股器（选股器管理，2026-09-07）                                     */
 /* ------------------------------------------------------------------ */
+
+export interface ScreenerBatchScanInput {
+  screenerId: string
+  market?: string | undefined
+  scope?: 'main' | 'all' | 'pool' | undefined
+  scanLimit?: number | undefined
+  params?: Record<string, number> | undefined
+  symbols?: Array<{ market?: string; symbol: string; name?: string }> | undefined
+}
+
+export interface ScreenerBatchScanResponse {
+  ok: true
+  screenerId: string
+  dataDate: string
+  universeSize: number
+  scanned: number
+  failed: number
+  elapsedMs: number
+  cached: boolean
+  hits: Array<{
+    market: string
+    symbol: string
+    name?: string
+    date: string
+    price: number
+    metrics: Record<string, number>
+    reason: string
+    reasonKey?: string
+    reasonParams?: Record<string, string | number>
+  }>
+}
+
+/** 后端全市场高速批量选股：本地通达信+daily-bars 零网络直扫；不可用时返回 null 由前端回退逐只扫描。 */
+export async function scanScreener(input: ScreenerBatchScanInput): Promise<ScreenerBatchScanResponse | null> {
+  try {
+    const response = await fetch('/dshtrading/api/strategies/screeners/scan', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    })
+    if (!response.ok) return null
+    const wire = (await response.json()) as ScreenerBatchScanResponse | { ok: false }
+    if (!wire || wire.ok !== true || !Array.isArray(wire.hits)) return null
+    return wire
+  } catch (err) {
+    console.warn('[dsh-trading] scanScreener failed, fallback to per-symbol scan:', err)
+    return null
+  }
+}
 
 /** 拉取自定义选股器名册（含内置覆盖记录；前端校验后并入名册）。 */
 export async function fetchCustomScreeners(): Promise<CustomScreenerRecord[]> {
@@ -1707,6 +1769,7 @@ export interface TradingBridgeService extends TradingBridgeExtras {
   saveCustomScreener: typeof saveCustomScreener
   deleteCustomScreener: typeof deleteCustomScreener
   resetScreener: typeof resetScreener
+  scanScreener: typeof scanScreener
   fetchKnowledgeCards: typeof fetchKnowledgeCards
   fetchFundamentals: typeof fetchFundamentals
   fetchNews: typeof fetchNews
@@ -1728,6 +1791,7 @@ export function createTradingBridgeService(extras?: TradingBridgeExtras): Tradin
     saveCustomScreener,
     deleteCustomScreener,
     resetScreener,
+    scanScreener,
     fetchKnowledgeCards,
     fetchFundamentals,
     fetchNews,

@@ -17,6 +17,7 @@ import { dshHomeDir } from '@dshtrading/dsh-home'
  */
 export interface LocalDataConfig {
   tdxDir?: string
+  dailyBarsDir?: string
   zhinanzhenDataDir?: string
   reportDir?: string
   ztSkillDir?: string
@@ -42,6 +43,7 @@ export function readLocalDataConfig(file: string = localDataConfigFile()): Local
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
     config = {
       ...(typeof raw.tdxDir === 'string' && raw.tdxDir.trim() ? { tdxDir: raw.tdxDir.trim() } : {}),
+      ...(typeof raw.dailyBarsDir === 'string' && raw.dailyBarsDir.trim() ? { dailyBarsDir: raw.dailyBarsDir.trim() } : {}),
       ...(typeof raw.zhinanzhenDataDir === 'string' && raw.zhinanzhenDataDir.trim() ? { zhinanzhenDataDir: raw.zhinanzhenDataDir.trim() } : {}),
       ...(typeof raw.reportDir === 'string' && raw.reportDir.trim() ? { reportDir: raw.reportDir.trim() } : {}),
       ...(typeof raw.ztSkillDir === 'string' && raw.ztSkillDir.trim() ? { ztSkillDir: raw.ztSkillDir.trim() } : {}),
@@ -56,6 +58,11 @@ export function readLocalDataConfig(file: string = localDataConfigFile()): Local
 /** 通达信目录：DSH_TRADING_TDX_DIR > local-data.json tdxDir。 */
 export function tdxDir(): string | undefined {
   return process.env.DSH_TRADING_TDX_DIR ?? readLocalDataConfig().tdxDir
+}
+
+/** 每日日线增量目录：DSH_TRADING_DAILY_BARS_DIR > local-data.json dailyBarsDir > DSH_HOME/daily-bars。 */
+export function dailyBarsDir(): string {
+  return process.env.DSH_TRADING_DAILY_BARS_DIR ?? readLocalDataConfig().dailyBarsDir ?? path.join(dshHomeDir(), 'daily-bars')
 }
 
 /** 通达信除权文件 gbbq。 */
